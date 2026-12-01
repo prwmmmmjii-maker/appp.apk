@@ -4,6 +4,7 @@ import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.ai.GeminiTutorRepository
+import com.example.ai.ParagraphExplanationResult
 import com.example.data.TuitionRepository
 import com.example.model.AvatarExpression
 import com.example.model.BookChapter
@@ -20,7 +21,9 @@ import com.example.model.UiState
 import com.example.voice.TeacherVoiceManager
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -141,7 +144,11 @@ class ClassroomViewModel(
 
     private var lessonInitialized = false
     private var studyTimerJob: Job? = null
+    private var activeAiJob: Job? = null
     private var accumulatedSeconds = 0L
+
+    // Cache / in-flight prefetch keyed by "${paragraphId}_${language.name}" to eliminate dead air & duplicate calls
+    private val explanationPrefetches = mutableMapOf<String, Deferred<Result<ParagraphExplanationResult>>>()
 
     init {
         viewModelScope.launch {
@@ -192,7 +199,7 @@ class ClassroomViewModel(
         _speechRate.value = rate
         voiceManager.configureVoice(preset, rate, lang)
 
-        // Intelligent Student Memory: resume from exact paragraph where student stopped!
+        // Intelligent Student Memory: resume from exact paragraph after the last completed paragraph
         val startIndex = if (profile.lastBookId == bookId && profile.lastParagraphIndex != null) {
             profile.lastParagraphIndex.toInt().coerceIn(0, data.paragraphs.lastIndex)
         } else {
@@ -201,37 +208,54 @@ class ClassroomViewModel(
         }
         _currentParagraphIndex.value = startIndex
         val para = data.paragraphs[startIndex]
+        val chapter = data.chapters.firstOrNull { it.id == para.chapterId }
         _activeDifficultWords.value = para.difficultWords
         para.explanationFor(lang)?.let { _activeExplanation.value = it }
         para.exampleText?.let { _activeExample.value = it }
 
-        val resuming = profile.lastBookId == bookId && startIndex > 0
+        val completedCount = data.paragraphs.count { it.completed }
+        val resuming = completedCount > 0 || (profile.lastBookId == bookId && startIndex > 0)
+        val namePart = profile.studentName.trim().ifBlank { "Student" }
         val welcomeMsg = if (resuming) {
             when (lang) {
                 TeachingLanguage.ENGLISH ->
-                    "Welcome back, ${profile.studentName}! Last time we reached Page ${para.pageNumber}. Let's continue with paragraph ${startIndex + 1}. Please read it aloud until the full stop."
+                    "Welcome back, $namePart! Last time we finished up to paragraph $startIndex on Page ${para.pageNumber}. Let's continue with paragraph ${startIndex + 1}. Please read it aloud until the full stop."
                 TeachingLanguage.HINDI ->
-                    "वापस स्वागत है ${profile.studentName}! पिछली बार हम पेज ${para.pageNumber} पर थे। आइए पैराग्राफ ${startIndex + 1} से आगे पढ़ते हैं। कृपया इसे धीरे-धीरे पढ़ें।"
+                    "वापस स्वागत है $namePart! पिछली बार हमने पेज ${para.pageNumber} तक पढ़ा था। आइए पैराग्राफ ${startIndex + 1} से आगे शुरू करते हैं। कृपया इसे पूर्ण विराम तक पढ़ें।"
                 TeachingLanguage.HINGLISH ->
-                    "Welcome back, ${profile.studentName}! Last time hum Page ${para.pageNumber} par the. Chaliye paragraph ${startIndex + 1} se continue karte hain. Please is paragraph ko full stop tak padhiye."
+                    "Welcome back, $namePart! Last time hum Page ${para.pageNumber} par the. Chaliye paragraph ${startIndex + 1} se continue karte hain. Please ise full stop tak padhiye."
             }
         } else {
             when (lang) {
                 TeachingLanguage.ENGLISH ->
-                    "Hello ${profile.studentName}! Today we are studying ${data.book?.title ?: "your textbook"} together. Let's start with paragraph 1 on Page ${para.pageNumber}. Please read it aloud until the full stop."
+                    "Namaste, $namePart! I have recognized your textbook page. Let's begin with the first paragraph. Please read the first paragraph until the full stop."
                 TeachingLanguage.HINDI ->
-                    "नमस्ते ${profile.studentName}! आज हम ${data.book?.title ?: "आपकी किताब"} साथ में पढ़ेंगे। आइए पेज ${para.pageNumber} के पहले पैराग्राफ से शुरू करते हैं। कृपया इसे पूर्ण विराम तक पढ़ें।"
+                    "नमस्ते $namePart! मैंने आपकी किताब का पेज पढ़ लिया है। आइए पहले पैराग्राफ से शुरू करते हैं। कृपया पहले पैराग्राफ को पूर्ण विराम तक पढ़ें।"
                 TeachingLanguage.HINGLISH ->
-                    "Hello ${profile.studentName}! Aaj hum ${data.book?.title ?: "aapki book"} saath mein padhenge. Chaliye Page ${para.pageNumber} ke pehle paragraph se start karte hain. Please ise full stop tak aloud padhiye."
+                    "Namaste, $namePart! Maine aapki book ka page recognize kar liya hai. Chaliye first paragraph se start karte hain. Please first paragraph ko full stop tak padhiye."
             }
         }
 
         _currentStep.value = TeachingStep.READING
         appendTeacherTurn(welcomeMsg, "Step 1: Reading")
         voiceManager.speak(welcomeMsg, lang)
+
+        viewModelScope.launch {
+            repository.updateIntelligentMemory(
+                userId = currentUserId,
+                lastBookId = bookId,
+                lastChapterId = para.chapterId,
+                lastBookTitle = data.book?.title,
+                lastChapterTitle = chapter?.title,
+                lastPageIndex = para.pageNumber.toInt(),
+                lastParagraphIndex = startIndex,
+                lastTeachingStep = TeachingStep.READING.name
+            )
+        }
     }
 
     fun switchLanguage(newLanguage: TeachingLanguage) {
+        if (_activeLanguage.value == newLanguage) return
         _activeLanguage.value = newLanguage
         voiceManager.configureVoice(_voicePreset.value, _speechRate.value, newLanguage)
         viewModelScope.launch {
@@ -246,12 +270,11 @@ class ClassroomViewModel(
                 preferredVoice = profile.preferredVoice,
                 speechRate = _speechRate.value.toDouble()
             )
-            // Immediately refresh explanation in the newly chosen language if we are past reading
             if (_currentStep.value.stepNumber >= TeachingStep.EXPLANATION.stepNumber) {
                 explainCurrentParagraph(simplerMode = false)
             } else {
                 val msg = when (newLanguage) {
-                    TeachingLanguage.ENGLISH -> "Sure! I will teach in simple English now."
+                    TeachingLanguage.ENGLISH -> "Sure! I will teach in simple Indian English now."
                     TeachingLanguage.HINDI -> "ज़रूर! अब मैं आपको आसान हिन्दी में पढ़ाऊँगी।"
                     TeachingLanguage.HINGLISH -> "Bilkul! Ab main aapko friendly Hinglish mein samjhaungi."
                 }
@@ -279,6 +302,7 @@ class ClassroomViewModel(
     }
 
     fun startReadingAloudMic() {
+        _errorMessage.value = null
         _currentStep.value = TeachingStep.LISTENING
         voiceManager.interruptAndStartListening(
             language = _activeLanguage.value,
@@ -289,6 +313,7 @@ class ClassroomViewModel(
     }
 
     fun startVoiceConversationMic() {
+        _errorMessage.value = null
         voiceManager.interruptAndStartListening(
             language = _activeLanguage.value,
             longReadingMode = false
@@ -297,54 +322,93 @@ class ClassroomViewModel(
         }
     }
 
+    private fun startExplanationPrefetchIfNeeded(
+        para: BookParagraph,
+        book: ScannedBook,
+        profile: StudentProfile,
+        lang: TeachingLanguage
+    ) {
+        if (!para.explanationFor(lang).isNullOrBlank() && !para.exampleText.isNullOrBlank()) return
+        val key = "${para.id}_${lang.name}"
+        val existing = explanationPrefetches[key]
+        if (existing != null && existing.isActive) {
+            return
+        }
+        explanationPrefetches[key] = viewModelScope.async {
+            geminiTutor.explainParagraph(
+                paragraph = para,
+                book = book,
+                profile = profile,
+                language = lang,
+                simplerMode = false
+            )
+        }
+    }
+
     fun onStudentFinishedReading(spokenTranscript: String) {
         val data = (classroomState.value as? UiState.Success)?.data ?: return
+        val book = data.book ?: return
         val para = data.paragraphs.getOrNull(_currentParagraphIndex.value) ?: return
         val profile = data.profile ?: StudentProfile(userId = currentUserId, studentName = "Student")
         val lang = _activeLanguage.value
 
         appendStudentTurn(spokenTranscript)
-        viewModelScope.launch {
+        activeAiJob?.cancel()
+        activeAiJob = viewModelScope.launch {
             _isAiBusy.value = true
+            _errorMessage.value = null
             _currentStep.value = TeachingStep.LISTENING
-            val eval = geminiTutor.evaluateStudentReading(
-                expectedParagraph = para.text,
-                spokenTranscript = spokenTranscript,
-                profile = profile,
-                language = lang
-            )
-            _isAiBusy.value = false
-            eval.onSuccess { res ->
-                _avatarExpression.value = AvatarExpression.ENCOURAGING
-                val feedbackText = buildString {
-                    append(res.feedback)
-                    if (!res.correctedWordTip.isNullOrBlank()) {
-                        append(" ")
-                        append(res.correctedWordTip)
+            try {
+                // Warm up explanation in parallel while evaluating reading so there's zero wait after praise
+                startExplanationPrefetchIfNeeded(para, book, profile, lang)
+
+                val eval = geminiTutor.evaluateStudentReading(
+                    expectedParagraph = para.text,
+                    spokenTranscript = spokenTranscript,
+                    profile = profile,
+                    language = lang
+                )
+                eval.onSuccess { res ->
+                    _avatarExpression.value = AvatarExpression.ENCOURAGING
+                    val feedbackText = buildString {
+                        append(res.feedback)
+                        if (!res.correctedWordTip.isNullOrBlank()) {
+                            append(" ")
+                            append(res.correctedWordTip)
+                        }
                     }
-                }
-                appendTeacherTurn(feedbackText, "Step 2: Listening")
-                if (res.completedReading) {
-                    voiceManager.speak(feedbackText, lang) {
-                        explainCurrentParagraph(simplerMode = false)
+                    appendTeacherTurn(feedbackText, "Step 2: Listening")
+                    if (res.completedReading) {
+                        voiceManager.speak(feedbackText, lang) {
+                            explainCurrentParagraph(simplerMode = false)
+                        }
+                    } else {
+                        voiceManager.speak(feedbackText, lang)
                     }
-                } else {
-                    voiceManager.speak(feedbackText, lang)
+                }.onFailure { err ->
+                    _errorMessage.value = err.localizedMessage ?: "Reading check failed. Please try again."
                 }
-            }.onFailure { err ->
-                _errorMessage.value = err.localizedMessage
+            } finally {
+                _isAiBusy.value = false
             }
         }
     }
 
     fun markReadDoneAndExplain() {
         val data = (classroomState.value as? UiState.Success)?.data ?: return
+        val book = data.book ?: return
         val para = data.paragraphs.getOrNull(_currentParagraphIndex.value) ?: return
+        val profile = data.profile ?: StudentProfile(userId = currentUserId, studentName = "Student")
         val lang = _activeLanguage.value
+
+        _errorMessage.value = null
+        // Start fetching explanation immediately in background while speaking the 2s praise!
+        startExplanationPrefetchIfNeeded(para, book, profile, lang)
+
         val praise = when (lang) {
-            TeachingLanguage.ENGLISH -> "Very good! Now let's understand what paragraph ${para.orderIndex + 1} means."
-            TeachingLanguage.HINDI -> "बहुत बढ़िया! अब समझते हैं कि इस पैराग्राफ का क्या मतलब है।"
-            TeachingLanguage.HINGLISH -> "Bahut accha! Ab chaliye samajhte hain ki is paragraph ka matlab kya hai."
+            TeachingLanguage.ENGLISH -> "Very good! Now let me explain what this paragraph means."
+            TeachingLanguage.HINDI -> "बहुत बढ़िया! अब मैं आपको समझाती हूँ कि इस पैराग्राफ का क्या मतलब है।"
+            TeachingLanguage.HINGLISH -> "Bahut accha! Ab main aapko samjhati hoon ki is paragraph ka matlab kya hai."
         }
         _avatarExpression.value = AvatarExpression.ENCOURAGING
         appendTeacherTurn(praise, "Step 3: Explanation")
@@ -360,61 +424,78 @@ class ClassroomViewModel(
         val profile = data.profile ?: StudentProfile(userId = currentUserId, studentName = "Student")
         val lang = _activeLanguage.value
 
-        viewModelScope.launch {
+        activeAiJob?.cancel()
+        activeAiJob = viewModelScope.launch {
             _isAiBusy.value = true
             _currentStep.value = TeachingStep.EXPLANATION
             _errorMessage.value = null
+            try {
+                val cached = if (!simplerMode) para.explanationFor(lang) else null
+                if (!cached.isNullOrBlank() && !para.exampleText.isNullOrBlank()) {
+                    _isAiBusy.value = false
+                    presentExplanation(
+                        explanation = cached,
+                        example = para.exampleText,
+                        checkPrompt = defaultCheckPrompt(lang),
+                        words = para.difficultWords,
+                        lang = lang
+                    )
+                    return@launch
+                }
 
-            val cached = if (!simplerMode) para.explanationFor(lang) else null
-            if (!cached.isNullOrBlank() && !para.exampleText.isNullOrBlank()) {
-                _isAiBusy.value = false
-                presentExplanation(
-                    explanation = cached,
-                    example = para.exampleText,
-                    checkPrompt = defaultCheckPrompt(lang),
-                    words = para.difficultWords,
-                    lang = lang
-                )
-                return@launch
-            }
-
-            val result = geminiTutor.explainParagraph(
-                paragraph = para,
-                book = book,
-                profile = profile,
-                language = lang,
-                simplerMode = simplerMode
-            )
-            _isAiBusy.value = false
-            result.onSuccess { res ->
-                repository.updateParagraphExplanation(
-                    userId = currentUserId,
-                    bookId = bookId,
-                    paragraphId = para.id,
-                    language = lang,
-                    explanation = res.explanation,
-                    exampleText = res.everydayExample,
-                    difficultWords = res.difficultWords
-                )
-                if (simplerMode) {
-                    val topicLabel = "${book.title} (P.${para.pageNumber})"
-                    val updatedDiff = (profile.difficultTopics + topicLabel).distinct().takeLast(30)
-                    val updatedRev = (profile.revisionTopics + para.text.take(80)).distinct().takeLast(30)
-                    repository.updateIntelligentMemory(
-                        userId = currentUserId,
-                        difficultTopics = updatedDiff,
-                        revisionTopics = updatedRev
+                val key = "${para.id}_${lang.name}"
+                val result = if (!simplerMode && explanationPrefetches.containsKey(key)) {
+                    val prefetched = explanationPrefetches.remove(key)!!.await()
+                    if (prefetched.isSuccess) prefetched else geminiTutor.explainParagraph(
+                        paragraph = para,
+                        book = book,
+                        profile = profile,
+                        language = lang,
+                        simplerMode = false
+                    )
+                } else {
+                    geminiTutor.explainParagraph(
+                        paragraph = para,
+                        book = book,
+                        profile = profile,
+                        language = lang,
+                        simplerMode = simplerMode
                     )
                 }
-                presentExplanation(
-                    explanation = res.explanation,
-                    example = res.everydayExample,
-                    checkPrompt = res.checkPrompt,
-                    words = res.difficultWords,
-                    lang = lang
-                )
-            }.onFailure { err ->
-                _errorMessage.value = err.localizedMessage ?: "Failed to get explanation."
+
+                result.onSuccess { res ->
+                    repository.updateParagraphExplanation(
+                        userId = currentUserId,
+                        bookId = bookId,
+                        paragraphId = para.id,
+                        language = lang,
+                        explanation = res.explanation,
+                        exampleText = res.everydayExample,
+                        difficultWords = res.difficultWords
+                    )
+                    if (simplerMode) {
+                        val topicLabel = "${book.title} (P.${para.pageNumber})"
+                        val updatedDiff = (profile.difficultTopics + topicLabel).distinct().takeLast(30)
+                        val updatedRev = (profile.revisionTopics + para.text.take(80)).distinct().takeLast(30)
+                        repository.updateIntelligentMemory(
+                            userId = currentUserId,
+                            difficultTopics = updatedDiff,
+                            revisionTopics = updatedRev
+                        )
+                    }
+                    _isAiBusy.value = false
+                    presentExplanation(
+                        explanation = res.explanation,
+                        example = res.everydayExample,
+                        checkPrompt = res.checkPrompt,
+                        words = res.difficultWords,
+                        lang = lang
+                    )
+                }.onFailure { err ->
+                    _errorMessage.value = err.localizedMessage ?: "Failed to get explanation from Gemini."
+                }
+            } finally {
+                _isAiBusy.value = false
             }
         }
     }
@@ -456,6 +537,7 @@ class ClassroomViewModel(
         val data = (classroomState.value as? UiState.Success)?.data ?: return
         val book = data.book ?: return
         val para = data.paragraphs.getOrNull(_currentParagraphIndex.value)
+        val currentPage = data.pages.firstOrNull { it.id == para?.pageId }
         val profile = data.profile ?: StudentProfile(userId = currentUserId, studentName = "Student")
         val chapterTitle = data.chapters.firstOrNull { it.id == para?.chapterId }?.title ?: "Chapter"
         val lang = _activeLanguage.value
@@ -463,68 +545,76 @@ class ClassroomViewModel(
         voiceManager.stopSpeaking()
         appendStudentTurn(trimmed)
 
-        viewModelScope.launch {
+        activeAiJob?.cancel()
+        activeAiJob = viewModelScope.launch {
             _isAiBusy.value = true
             _errorMessage.value = null
-            val result = geminiTutor.answerStudentMessage(
-                studentMessage = trimmed,
-                currentParagraph = para,
-                chapterTitle = chapterTitle,
-                book = book,
-                profile = profile,
-                language = lang,
-                recentQa = data.qaHistory
-            )
-            _isAiBusy.value = false
+            try {
+                val result = geminiTutor.answerStudentMessage(
+                    studentMessage = trimmed,
+                    currentParagraph = para,
+                    currentPageText = currentPage?.rawText.orEmpty(),
+                    chapterTitle = chapterTitle,
+                    book = book,
+                    profile = profile,
+                    language = lang,
+                    recentQa = data.qaHistory
+                )
+                result.onSuccess { reply ->
+                    val replyHasDevanagari = reply.spokenReply.any { it in '\u0900'..'\u097F' }
+                    val replyLang = if (replyHasDevanagari) TeachingLanguage.HINDI else lang
 
-            result.onSuccess { reply ->
-                if (para != null) {
-                    repository.addQaEntry(
-                        userId = currentUserId,
-                        bookId = bookId,
-                        chapterId = para.chapterId,
-                        paragraphId = para.id,
-                        pageNumber = para.pageNumber.toInt(),
-                        question = trimmed,
-                        answer = reply.spokenReply,
-                        language = lang
-                    )
-                    val updatedQuestions = (profile.recentQuestions + trimmed.take(280)).distinct().takeLast(20)
-                    val updatedDiff = if (reply.flagDifficultTopic) {
-                        (profile.difficultTopics + "${book.title} P.${para.pageNumber}").distinct().takeLast(30)
-                    } else null
-                    repository.updateIntelligentMemory(
-                        userId = currentUserId,
-                        recentQuestions = updatedQuestions,
-                        difficultTopics = updatedDiff
-                    )
-                }
+                    if (para != null) {
+                        repository.addQaEntry(
+                            userId = currentUserId,
+                            bookId = bookId,
+                            chapterId = para.chapterId,
+                            paragraphId = para.id,
+                            pageNumber = para.pageNumber.toInt(),
+                            question = trimmed,
+                            answer = reply.spokenReply,
+                            language = replyLang
+                        )
+                        val updatedQuestions = (profile.recentQuestions + trimmed.take(280)).distinct().takeLast(20)
+                        val updatedDiff = if (reply.flagDifficultTopic) {
+                            (profile.difficultTopics + "${book.title} P.${para.pageNumber}").distinct().takeLast(30)
+                        } else null
+                        repository.updateIntelligentMemory(
+                            userId = currentUserId,
+                            recentQuestions = updatedQuestions,
+                            difficultTopics = updatedDiff
+                        )
+                    }
 
-                when (reply.intent) {
-                    "YES_UNDERSTOOD", "NEXT_PARAGRAPH" -> {
-                        appendTeacherTurn(reply.spokenReply, "Great!")
-                        voiceManager.speak(reply.spokenReply, lang) {
-                            confirmUnderstoodAndAdvance()
+                    _isAiBusy.value = false
+                    when (reply.intent) {
+                        "YES_UNDERSTOOD", "NEXT_PARAGRAPH" -> {
+                            appendTeacherTurn(reply.spokenReply, "Great!")
+                            voiceManager.speak(reply.spokenReply, replyLang) {
+                                confirmUnderstoodAndAdvance()
+                            }
+                        }
+                        "NO_REPEAT", "EXPLAIN_AGAIN" -> {
+                            appendTeacherTurn(reply.spokenReply, "Explaining Simpler")
+                            explainCurrentParagraph(simplerMode = true)
+                        }
+                        "READ_SENTENCE" -> {
+                            readCurrentParagraphAloud()
+                        }
+                        "GIVE_EXAMPLE" -> {
+                            appendTeacherTurn(reply.spokenReply, "Everyday Example")
+                            voiceManager.speak(reply.spokenReply, replyLang)
+                        }
+                        else -> {
+                            appendTeacherTurn(reply.spokenReply, "Doubt Cleared")
+                            voiceManager.speak(reply.spokenReply, replyLang)
                         }
                     }
-                    "NO_REPEAT", "EXPLAIN_AGAIN" -> {
-                        appendTeacherTurn(reply.spokenReply, "Explaining Simpler")
-                        explainCurrentParagraph(simplerMode = true)
-                    }
-                    "READ_SENTENCE" -> {
-                        readCurrentParagraphAloud()
-                    }
-                    "GIVE_EXAMPLE" -> {
-                        appendTeacherTurn(reply.spokenReply, "Everyday Example")
-                        voiceManager.speak(reply.spokenReply, lang)
-                    }
-                    else -> {
-                        appendTeacherTurn(reply.spokenReply, "Doubt Cleared")
-                        voiceManager.speak(reply.spokenReply, lang)
-                    }
+                }.onFailure { err ->
+                    _errorMessage.value = err.localizedMessage ?: "Couldn't reach Vidya Ma'am. Please check internet."
                 }
-            }.onFailure { err ->
-                _errorMessage.value = err.localizedMessage ?: "Couldn't reach Vidya Ma'am. Please check internet."
+            } finally {
+                _isAiBusy.value = false
             }
         }
     }
@@ -562,8 +652,8 @@ class ClassroomViewModel(
         val lang = _activeLanguage.value
 
         viewModelScope.launch {
-            val samePageRemaining = paragraphs.drop(currentIdx + 1).any { it.pageId == currentPara.pageId && !it.completed }
-            val sameChapRemaining = paragraphs.drop(currentIdx + 1).any { it.chapterId == currentPara.chapterId && !it.completed }
+            val samePageRemaining = paragraphs.any { it.id != currentPara.id && it.pageId == currentPara.pageId && !it.completed }
+            val sameChapRemaining = paragraphs.any { it.id != currentPara.id && it.chapterId == currentPara.chapterId && !it.completed }
 
             if (!currentPara.completed) {
                 repository.markParagraphCompleted(
@@ -582,21 +672,19 @@ class ClassroomViewModel(
                 val nextPara = paragraphs[nextIndex]
                 val nextChapter = data.chapters.firstOrNull { it.id == nextPara.chapterId }
 
-                if (!currentPara.completed) {
-                    repository.updateIntelligentMemory(
-                        userId = currentUserId,
-                        lastBookId = bookId,
-                        lastChapterId = nextPara.chapterId,
-                        lastBookTitle = book.title,
-                        lastChapterTitle = nextChapter?.title,
-                        lastPageIndex = nextPara.pageNumber.toInt(),
-                        lastParagraphIndex = nextIndex,
-                        lastTeachingStep = TeachingStep.READING.name,
-                        addCompletedParagraphs = 1L,
-                        addCompletedPages = if (!samePageRemaining) 1L else 0L,
-                        addCompletedChapters = if (!sameChapRemaining) 1L else 0L
-                    )
-                }
+                repository.updateIntelligentMemory(
+                    userId = currentUserId,
+                    lastBookId = bookId,
+                    lastChapterId = nextPara.chapterId,
+                    lastBookTitle = book.title,
+                    lastChapterTitle = nextChapter?.title,
+                    lastPageIndex = nextPara.pageNumber.toInt(),
+                    lastParagraphIndex = nextIndex,
+                    lastTeachingStep = TeachingStep.READING.name,
+                    addCompletedParagraphs = if (!currentPara.completed) 1L else 0L,
+                    addCompletedPages = if (!currentPara.completed && !samePageRemaining) 1L else 0L,
+                    addCompletedChapters = if (!currentPara.completed && !sameChapRemaining) 1L else 0L
+                )
 
                 _currentParagraphIndex.value = nextIndex
                 _currentStep.value = TeachingStep.READING
@@ -608,15 +696,29 @@ class ClassroomViewModel(
 
                 val nextMsg = when (lang) {
                     TeachingLanguage.ENGLISH ->
-                        "Wonderful! Let's move to paragraph ${nextIndex + 1} on Page ${nextPara.pageNumber}. Please read it aloud until the full stop."
+                        "Wonderful! Let's move to the next paragraph on Page ${nextPara.pageNumber}. Please read it aloud until the full stop."
                     TeachingLanguage.HINDI ->
-                        "बहुत अच्छे! अब पेज ${nextPara.pageNumber} के अगले पैराग्राफ ${nextIndex + 1} पर चलते हैं। कृपया इसे पढ़ें।"
+                        "बहुत अच्छे! अब पेज ${nextPara.pageNumber} के अगले पैराग्राफ पर चलते हैं। कृपया इसे पूर्ण विराम तक पढ़ें।"
                     TeachingLanguage.HINGLISH ->
-                        "Shabash! Ab chaliye Page ${nextPara.pageNumber} ke next paragraph ${nextIndex + 1} par. Please ise full stop tak padhiye."
+                        "Wonderful! Ab chaliye Page ${nextPara.pageNumber} ke next paragraph par. Please ise full stop tak padhiye."
                 }
                 appendTeacherTurn(nextMsg, "Step 6: Next Paragraph")
                 voiceManager.speak(nextMsg, lang)
             } else {
+                val lastChapter = data.chapters.firstOrNull { it.id == currentPara.chapterId }
+                repository.updateIntelligentMemory(
+                    userId = currentUserId,
+                    lastBookId = bookId,
+                    lastChapterId = currentPara.chapterId,
+                    lastBookTitle = book.title,
+                    lastChapterTitle = lastChapter?.title,
+                    lastPageIndex = currentPara.pageNumber.toInt(),
+                    lastParagraphIndex = currentIdx,
+                    lastTeachingStep = TeachingStep.COMPLETED.name,
+                    addCompletedParagraphs = if (!currentPara.completed) 1L else 0L,
+                    addCompletedPages = if (!currentPara.completed && !samePageRemaining) 1L else 0L,
+                    addCompletedChapters = if (!currentPara.completed && !sameChapRemaining) 1L else 0L
+                )
                 _currentStep.value = TeachingStep.COMPLETED
                 val doneMsg = when (lang) {
                     TeachingLanguage.ENGLISH -> "Congratulations! You have completed all scanned pages in ${book.title}! Let's check the Revision tab for a chapter summary."
@@ -655,28 +757,32 @@ class ClassroomViewModel(
         val texts = chapParas.map { it.text }.ifEmpty { chapPages.map { it.rawText } }
         val exercises = chapPages.flatMap { it.exercises }.distinct()
 
-        viewModelScope.launch {
+        activeAiJob?.cancel()
+        activeAiJob = viewModelScope.launch {
             _isAiBusy.value = true
             _errorMessage.value = null
-            val res = geminiTutor.generateChapterRevision(
-                chapterTitle = chapter.title,
-                chapterTexts = texts,
-                exercises = exercises,
-                profile = profile,
-                language = _activeLanguage.value
-            )
-            _isAiBusy.value = false
-            res.onSuccess { rev ->
-                repository.updateChapterRevision(
-                    userId = currentUserId,
-                    bookId = bookId,
-                    chapterId = chapterId,
-                    summary = rev.summary,
-                    quickRecap = rev.quickRecap,
-                    homeworkHelp = rev.homeworkHelp
+            try {
+                val res = geminiTutor.generateChapterRevision(
+                    chapterTitle = chapter.title,
+                    chapterTexts = texts,
+                    exercises = exercises,
+                    profile = profile,
+                    language = _activeLanguage.value
                 )
-            }.onFailure { err ->
-                _errorMessage.value = err.localizedMessage ?: "Failed to generate chapter revision."
+                res.onSuccess { rev ->
+                    repository.updateChapterRevision(
+                        userId = currentUserId,
+                        bookId = bookId,
+                        chapterId = chapterId,
+                        summary = rev.summary,
+                        quickRecap = rev.quickRecap,
+                        homeworkHelp = rev.homeworkHelp
+                    )
+                }.onFailure { err ->
+                    _errorMessage.value = err.localizedMessage ?: "Failed to generate chapter revision."
+                }
+            } finally {
+                _isAiBusy.value = false
             }
         }
     }
@@ -704,14 +810,17 @@ class ClassroomViewModel(
     }
 
     private fun defaultCheckPrompt(lang: TeachingLanguage): String = when (lang) {
-        TeachingLanguage.ENGLISH -> "Now tell me, did you understand this paragraph?"
-        TeachingLanguage.HINDI -> "अब बताइए, क्या आपको यह पैराग्राफ अच्छी तरह समझ आ गया?"
-        TeachingLanguage.HINGLISH -> "Ab bataiye, kya aapko yeh paragraph achhe se samajh aa gaya?"
+        TeachingLanguage.ENGLISH -> "Did you understand this?"
+        TeachingLanguage.HINDI -> "क्या आपको यह पैराग्राफ अच्छी तरह समझ आ गया?"
+        TeachingLanguage.HINGLISH -> "Kya aapko yeh paragraph achhe se samajh aa gaya?"
     }
 
     override fun onCleared() {
         super.onCleared()
         studyTimerJob?.cancel()
+        activeAiJob?.cancel()
+        explanationPrefetches.values.forEach { it.cancel() }
+        explanationPrefetches.clear()
         voiceManager.stopSpeaking()
         voiceManager.stopListening()
     }

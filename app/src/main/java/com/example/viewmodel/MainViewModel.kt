@@ -11,6 +11,7 @@ import com.example.model.StudentProfile
 import com.example.model.TeacherVoicePreset
 import com.example.model.TeachingLanguage
 import com.example.model.UiState
+import com.example.voice.TeacherVoiceManager
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -24,6 +25,13 @@ import kotlinx.coroutines.launch
 
 private const val TAG = "MainViewModel"
 private const val STOP_TIMEOUT_MS = 5000L
+
+enum class GreetingStatus {
+    IDLE,
+    PENDING_PLAYBACK,
+    PLAYING,
+    COMPLETED
+}
 
 class MainViewModel(
     private val repository: TuitionRepository,
@@ -84,6 +92,59 @@ class MainViewModel(
     private val _isSaving = MutableStateFlow(false)
     val isSaving: StateFlow<Boolean> = _isSaving.asStateFlow()
 
+    private val _greetingStatus = MutableStateFlow(GreetingStatus.IDLE)
+    val greetingStatus: StateFlow<GreetingStatus> = _greetingStatus.asStateFlow()
+
+    private var hasDispatchedSessionGreeting = false
+    private var isFirstLoginSession = false
+
+    fun markFirstLoginProfileCreated() {
+        isFirstLoginSession = true
+    }
+
+    fun buildLoginGreetingText(profile: StudentProfile?, isFirstLogin: Boolean): String {
+        val rawName = profile?.studentName?.trim().orEmpty()
+        if (rawName.isBlank()) {
+            return "Namaste! Welcome to your learning class."
+        }
+        return if (isFirstLogin) {
+            "Namaste, $rawName! Welcome! I am your personal AI teacher. Let's make learning easy and interesting together."
+        } else {
+            "Namaste, $rawName! Welcome back. I am your personal AI tuition teacher. What would you like to study today?"
+        }
+    }
+
+    fun triggerLoginGreetingIfNeeded(
+        profile: StudentProfile?,
+        voiceManager: TeacherVoiceManager
+    ) {
+        if (hasDispatchedSessionGreeting) return
+        hasDispatchedSessionGreeting = true
+
+        val preset = TeacherVoicePreset.fromRaw(profile?.preferredVoice)
+        val rate = (profile?.speechRate ?: 0.9).toFloat().coerceIn(0.6f, 1.6f)
+        val lang = TeachingLanguage.fromRaw(profile?.preferredLanguage)
+        // Always speak English/Hinglish greeting clearly with selected female voice
+        voiceManager.configureVoice(preset, rate, if (lang == TeachingLanguage.HINDI) TeachingLanguage.ENGLISH else lang)
+
+        val greetingText = buildLoginGreetingText(profile, isFirstLoginSession)
+        _greetingStatus.value = GreetingStatus.PENDING_PLAYBACK
+
+        voiceManager.speak(
+            text = greetingText,
+            language = TeachingLanguage.ENGLISH,
+            onStart = {
+                // Only mark active/completed once audio playback actually starts
+                _greetingStatus.value = GreetingStatus.PLAYING
+            },
+            onComplete = {
+                if (_greetingStatus.value == GreetingStatus.PLAYING) {
+                    _greetingStatus.value = GreetingStatus.COMPLETED
+                }
+            }
+        )
+    }
+
     fun saveStudentProfile(
         studentName: String,
         studentClass: Int,
@@ -91,11 +152,15 @@ class MainViewModel(
         language: TeachingLanguage,
         voicePreset: TeacherVoicePreset,
         speechRate: Double,
+        isNewProfile: Boolean = false,
         onSaved: () -> Unit = {}
     ) {
         viewModelScope.launch {
             _isSaving.value = true
             _actionMessage.value = null
+            if (isNewProfile) {
+                isFirstLoginSession = true
+            }
             val result = repository.saveOrUpdateProfile(
                 userId = currentUserId,
                 studentName = studentName,

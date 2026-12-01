@@ -1,7 +1,9 @@
 package com.example.voice
 
+import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Bundle
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
@@ -10,6 +12,7 @@ import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
 import android.util.Log
+import androidx.core.content.ContextCompat
 import com.example.model.TeacherVoicePreset
 import com.example.model.TeachingLanguage
 import kotlinx.coroutines.CoroutineScope
@@ -27,11 +30,20 @@ import java.util.UUID
 import kotlin.math.sin
 
 private const val TAG = "TeacherVoiceManager"
+private val MALE_WORD_REGEX = Regex("\\bmale\\b", RegexOption.IGNORE_CASE)
 
 data class TtsVoiceOption(
     val name: String,
     val displayLabel: String,
     val localeTag: String
+)
+
+private data class PendingUtterance(
+    val text: String,
+    val language: TeachingLanguage,
+    val startOffset: Int,
+    val onStart: (() -> Unit)?,
+    val onComplete: (() -> Unit)?
 )
 
 class TeacherVoiceManager(private val context: Context) {
@@ -75,66 +87,120 @@ class TeacherVoiceManager(private val context: Context) {
     private var currentVoicePreset: TeacherVoicePreset = TeacherVoicePreset.PRIYA
     private var currentSpeechRate: Float = 0.9f
     private var currentTextOffset: Int = 0
+    private var lastSpokenCharIndex: Int = 0
+
+    private var activeUtteranceId: String? = null
+    private var pendingOnStart: (() -> Unit)? = null
     private var pendingOnComplete: (() -> Unit)? = null
+    private var savedOnCompleteForResume: (() -> Unit)? = null
+    private var queuedBeforeInit: PendingUtterance? = null
 
     init {
         initTts()
     }
 
     private fun initTts() {
-        tts = TextToSpeech(context.applicationContext) { status ->
-            if (status == TextToSpeech.SUCCESS) {
-                ttsReady = true
-                discoverFemaleVoices()
-                applyVoiceConfiguration(currentVoicePreset, currentSpeechRate, lastSpokenLanguage)
-                tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                    override fun onStart(utteranceId: String?) {
-                        scope.launch {
-                            _isSpeaking.value = true
-                            _isPaused.value = false
-                            startSpeakingPulse()
-                        }
-                    }
+        try {
+            tts = TextToSpeech(context.applicationContext) { status ->
+                scope.launch {
+                    if (status == TextToSpeech.SUCCESS) {
+                        ttsReady = true
+                        discoverFemaleVoices()
+                        applyVoiceConfiguration(currentVoicePreset, currentSpeechRate, lastSpokenLanguage)
+                        tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                            override fun onStart(utteranceId: String?) {
+                                scope.launch {
+                                    if (utteranceId != activeUtteranceId) return@launch
+                                    _isSpeaking.value = true
+                                    _isPaused.value = false
+                                    _voiceError.value = null
+                                    startSpeakingPulse()
+                                    val startCb = pendingOnStart
+                                    pendingOnStart = null
+                                    startCb?.invoke()
+                                }
+                            }
 
-                    override fun onDone(utteranceId: String?) {
-                        scope.launch {
-                            _isSpeaking.value = false
-                            _spokenWordRange.value = null
-                            stopPulse()
-                            val callback = pendingOnComplete
-                            pendingOnComplete = null
-                            callback?.invoke()
-                        }
-                    }
+                            override fun onDone(utteranceId: String?) {
+                                scope.launch {
+                                    if (utteranceId != activeUtteranceId || _isPaused.value) return@launch
+                                    activeUtteranceId = null
+                                    _isSpeaking.value = false
+                                    _spokenWordRange.value = null
+                                    stopPulse()
+                                    val callback = pendingOnComplete
+                                    pendingOnComplete = null
+                                    pendingOnStart = null
+                                    callback?.invoke()
+                                }
+                            }
 
-                    @Deprecated("Deprecated in Java")
-                    override fun onError(utteranceId: String?) {
-                        scope.launch {
-                            _isSpeaking.value = false
-                            _spokenWordRange.value = null
-                            stopPulse()
-                            pendingOnComplete = null
-                        }
-                    }
+                            @Deprecated("Deprecated in Java")
+                            override fun onError(utteranceId: String?) {
+                                scope.launch {
+                                    if (utteranceId != activeUtteranceId) return@launch
+                                    activeUtteranceId = null
+                                    _isSpeaking.value = false
+                                    _spokenWordRange.value = null
+                                    stopPulse()
+                                    pendingOnStart = null
+                                    pendingOnComplete = null
+                                    _voiceError.value = "Audio playback failed on this device."
+                                }
+                            }
 
-                    override fun onRangeStart(
-                        utteranceId: String?,
-                        start: Int,
-                        end: Int,
-                        frame: Int
-                    ) {
-                        scope.launch {
-                            val adjustedStart = currentTextOffset + start
-                            val adjustedEnd = currentTextOffset + end
-                            _spokenWordRange.value = adjustedStart until adjustedEnd
-                            // Boost lip-sync pulse on word boundaries for natural mouth cadence
-                            _speechPulseAmplitude.value = (0.55f + ((end - start).coerceIn(1, 10) / 16f)).coerceAtMost(1f)
+                            override fun onError(utteranceId: String?, errorCode: Int) {
+                                scope.launch {
+                                    if (utteranceId != activeUtteranceId) return@launch
+                                    activeUtteranceId = null
+                                    _isSpeaking.value = false
+                                    _spokenWordRange.value = null
+                                    stopPulse()
+                                    pendingOnStart = null
+                                    pendingOnComplete = null
+                                    _voiceError.value = "Audio playback failed (code $errorCode)."
+                                }
+                            }
+
+                            override fun onRangeStart(
+                                utteranceId: String?,
+                                start: Int,
+                                end: Int,
+                                frame: Int
+                            ) {
+                                scope.launch {
+                                    if (utteranceId != activeUtteranceId) return@launch
+                                    val adjustedStart = currentTextOffset + start
+                                    val adjustedEnd = currentTextOffset + end
+                                    lastSpokenCharIndex = adjustedStart
+                                    _spokenWordRange.value = adjustedStart until adjustedEnd
+                                    _speechPulseAmplitude.value =
+                                        (0.55f + ((end - start).coerceIn(1, 10) / 16f)).coerceAtMost(1f)
+                                }
+                            }
+                        })
+
+                        val queued = queuedBeforeInit
+                        queuedBeforeInit = null
+                        if (queued != null && !_isMuted.value) {
+                            speak(
+                                text = queued.text,
+                                language = queued.language,
+                                startOffset = queued.startOffset,
+                                onStart = queued.onStart,
+                                onComplete = queued.onComplete
+                            )
                         }
+                    } else {
+                        Log.w(TAG, "TextToSpeech init failed with status $status")
+                        _voiceError.value = "Text-to-speech engine is not available on this device."
+                        queuedBeforeInit = null
                     }
-                })
-            } else {
-                Log.w(TAG, "TextToSpeech init failed with status $status")
+                }
             }
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to initialize TextToSpeech", e)
+            _voiceError.value = "Unable to initialize voice output."
         }
     }
 
@@ -147,18 +213,19 @@ class TeacherVoiceManager(private val context: Context) {
         val filtered = engineVoices
             .filter { voice ->
                 val lang = voice.locale.language.lowercase()
-                (lang == "en" || lang == "hi") &&
-                    !voice.name.contains("male", ignoreCase = true) ||
-                    voice.name.contains("female", ignoreCase = true)
+                val explicitlyMale = MALE_WORD_REGEX.containsMatchIn(voice.name)
+                (lang == "en" || lang == "hi") && !explicitlyMale
             }
             .sortedByDescending { voice ->
                 val tag = voice.locale.toLanguageTag()
-                when {
+                val femaleHint = if (isLikelyFemaleVoice(voice)) 2 else 0
+                val localeScore = when {
                     tag.equals("en-IN", true) -> 4
                     tag.equals("hi-IN", true) -> 3
                     tag.startsWith("en") -> 2
                     else -> 1
                 }
+                localeScore + femaleHint
             }
             .take(8)
             .map { v ->
@@ -169,6 +236,22 @@ class TeacherVoiceManager(private val context: Context) {
                 )
             }
         _availableVoices.value = filtered
+    }
+
+    private fun isLikelyFemaleVoice(voice: Voice): Boolean {
+        val name = voice.name.lowercase()
+        val features = try {
+            voice.features.joinToString(" ").lowercase()
+        } catch (_: Exception) {
+            ""
+        }
+        return name.contains("female") ||
+            features.contains("female") ||
+            name.contains("ena") ||
+            name.contains("enc") ||
+            name.contains("hia") ||
+            name.contains("hie") ||
+            name.contains("-sfb-")
     }
 
     fun configureVoice(preset: TeacherVoicePreset, speechRate: Float, language: TeachingLanguage) {
@@ -193,18 +276,26 @@ class TeacherVoiceManager(private val context: Context) {
         }
         val res = engine.setLanguage(targetLocale)
         if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
-            engine.setLanguage(Locale.UK)
-        }
-        // Pick an Indian English or Hindi female voice when available
-        val bestVoice: Voice? = try {
-            engine.voices?.firstOrNull { v ->
-                v.locale.language == targetLocale.language &&
-                    (v.locale.country.equals("IN", ignoreCase = true) ||
-                        v.name.contains("female", ignoreCase = true) ||
-                        v.name.contains("in", ignoreCase = true))
-            } ?: engine.voices?.firstOrNull { v ->
-                v.locale.language == "en" && v.locale.country.equals("IN", ignoreCase = true)
+            val fallback = engine.setLanguage(Locale.forLanguageTag("en-IN"))
+            if (fallback == TextToSpeech.LANG_MISSING_DATA || fallback == TextToSpeech.LANG_NOT_SUPPORTED) {
+                engine.setLanguage(Locale.UK)
             }
+        }
+        val bestVoice: Voice? = try {
+            val candidates = engine.voices.orEmpty()
+                .filter { v -> !MALE_WORD_REGEX.containsMatchIn(v.name) }
+            candidates
+                .filter { v ->
+                    v.locale.language == targetLocale.language &&
+                        v.locale.country.equals("IN", ignoreCase = true)
+                }
+                .maxByOrNull { v -> if (isLikelyFemaleVoice(v)) 10 else 1 }
+                ?: candidates
+                    .filter { v -> v.locale.language == targetLocale.language }
+                    .maxByOrNull { v -> if (isLikelyFemaleVoice(v)) 10 else 1 }
+                ?: candidates.firstOrNull { v ->
+                    v.locale.language == "en" && v.locale.country.equals("IN", ignoreCase = true)
+                }
         } catch (_: Exception) {
             null
         }
@@ -219,6 +310,7 @@ class TeacherVoiceManager(private val context: Context) {
         text: String,
         language: TeachingLanguage = lastSpokenLanguage,
         startOffset: Int = 0,
+        onStart: (() -> Unit)? = null,
         onComplete: (() -> Unit)? = null
     ) {
         val cleanText = text.trim()
@@ -226,29 +318,65 @@ class TeacherVoiceManager(private val context: Context) {
             onComplete?.invoke()
             return
         }
-        lastSpokenText = cleanText
+        if (startOffset == 0) {
+            lastSpokenText = cleanText
+            lastSpokenCharIndex = 0
+        }
         lastSpokenLanguage = language
         currentTextOffset = startOffset
-        pendingOnComplete = onComplete
+        savedOnCompleteForResume = null
 
-        if (_isMuted.value || !ttsReady) {
+        if (_isMuted.value) {
+            activeUtteranceId = null
             _isSpeaking.value = false
+            _isPaused.value = false
             return
         }
 
-        // Detect Devanagari script for automatic Hindi pronunciation in Hinglish mode
+        if (!ttsReady) {
+            queuedBeforeInit = PendingUtterance(
+                text = cleanText,
+                language = language,
+                startOffset = startOffset,
+                onStart = onStart,
+                onComplete = onComplete
+            )
+            return
+        }
+
+        // Prevent overlapping audio & stop active listening before teacher speaks
+        stopListening()
+        _isPaused.value = false
+        pendingOnStart = onStart
+        pendingOnComplete = onComplete
+
         val hasHindiScript = cleanText.any { it in '\u0900'..'\u097F' }
         val effectiveLang = if (hasHindiScript) TeachingLanguage.HINDI else language
         applyVoiceConfiguration(currentVoicePreset, currentSpeechRate, effectiveLang)
 
-        _isPaused.value = false
+        val toSpeak = cleanText.take(3800)
         val utteranceId = UUID.randomUUID().toString()
-        tts?.speak(cleanText, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+        activeUtteranceId = utteranceId
+        val result = tts?.speak(toSpeak, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+        if (result == TextToSpeech.ERROR) {
+            activeUtteranceId = null
+            pendingOnStart = null
+            pendingOnComplete = null
+            _isSpeaking.value = false
+            _voiceError.value = "Could not start voice playback."
+        }
     }
 
     fun stopSpeaking() {
+        queuedBeforeInit = null
+        activeUtteranceId = null
+        pendingOnStart = null
         pendingOnComplete = null
-        tts?.stop()
+        savedOnCompleteForResume = null
+        try {
+            tts?.stop()
+        } catch (_: Exception) {
+        }
         _isSpeaking.value = false
         _isPaused.value = false
         _spokenWordRange.value = null
@@ -257,25 +385,44 @@ class TeacherVoiceManager(private val context: Context) {
 
     fun pauseSpeaking() {
         if (_isSpeaking.value) {
-            tts?.stop()
-            _isSpeaking.value = false
             _isPaused.value = true
+            savedOnCompleteForResume = pendingOnComplete
+            pendingOnComplete = null
+            pendingOnStart = null
+            activeUtteranceId = null
+            try {
+                tts?.stop()
+            } catch (_: Exception) {
+            }
+            _isSpeaking.value = false
             stopPulse()
         }
     }
 
     fun resumeSpeaking() {
         if (_isPaused.value && lastSpokenText.isNotBlank()) {
-            val resumeSlice = if (currentTextOffset < lastSpokenText.length) {
-                lastSpokenText.substring(currentTextOffset)
-            } else lastSpokenText
-            speak(resumeSlice, lastSpokenLanguage, currentTextOffset, pendingOnComplete)
+            val safeIndex = lastSpokenCharIndex.coerceIn(0, (lastSpokenText.length - 1).coerceAtLeast(0))
+            val resumeSlice = lastSpokenText.substring(safeIndex).trimStart()
+            val adjustedOffset = lastSpokenText.length - resumeSlice.length
+            val completeCb = savedOnCompleteForResume
+            savedOnCompleteForResume = null
+            _isPaused.value = false
+            if (resumeSlice.isNotEmpty()) {
+                speak(
+                    text = resumeSlice,
+                    language = lastSpokenLanguage,
+                    startOffset = adjustedOffset,
+                    onComplete = completeCb
+                )
+            } else {
+                completeCb?.invoke()
+            }
         }
     }
 
     fun replayLast() {
         if (lastSpokenText.isNotBlank()) {
-            speak(lastSpokenText, lastSpokenLanguage, 0, null)
+            speak(lastSpokenText, lastSpokenLanguage, 0, null, null)
         }
     }
 
@@ -290,7 +437,6 @@ class TeacherVoiceManager(private val context: Context) {
         longReadingMode: Boolean = false,
         onResult: (String) -> Unit
     ) {
-        // Real-time interruption: stop teacher speech immediately!
         stopSpeaking()
         startListening(language, longReadingMode, onResult)
     }
@@ -301,11 +447,20 @@ class TeacherVoiceManager(private val context: Context) {
         onResult: (String) -> Unit
     ) {
         _voiceError.value = null
+        val micGranted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!micGranted) {
+            _voiceError.value = "Microphone permission is required for voice interaction. Please grant permission or type below."
+            return
+        }
         if (!SpeechRecognizer.isRecognitionAvailable(context)) {
-            _voiceError.value = "Speech recognition is not available on this device. You can type your response below."
+            _voiceError.value = "Speech recognition service is not installed on this device. Please type your response below."
             return
         }
         try {
+            stopSpeaking()
             speechRecognizer?.destroy()
             speechRecognizer = SpeechRecognizer.createSpeechRecognizer(context).apply {
                 setRecognitionListener(object : RecognitionListener {
@@ -331,8 +486,9 @@ class TeacherVoiceManager(private val context: Context) {
                     override fun onError(error: Int) {
                         _isListening.value = false
                         _speechPulseAmplitude.value = 0f
-                        if (error != SpeechRecognizer.ERROR_CLIENT && error != SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
-                            _voiceError.value = "Couldn't hear clearly (code $error). Try speaking closer or type below."
+                        val message = mapSpeechError(error)
+                        if (message != null) {
+                            _voiceError.value = message
                         }
                     }
 
@@ -344,6 +500,8 @@ class TeacherVoiceManager(private val context: Context) {
                         _partialTranscript.value = best
                         if (best.isNotEmpty()) {
                             onResult(best)
+                        } else {
+                            _voiceError.value = "Didn't catch anything. Tap the Mic and speak clearly."
                         }
                     }
 
@@ -367,19 +525,35 @@ class TeacherVoiceManager(private val context: Context) {
             val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, localeTag)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, localeTag)
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                // Allow natural pauses when reading a paragraph aloud
-                val silenceMs = if (longReadingMode) 2600L else 1800L
+                val silenceMs = if (longReadingMode) 2800L else 1800L
                 putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, silenceMs)
                 putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, silenceMs)
             }
             speechRecognizer?.startListening(intent)
             _isListening.value = true
+        } catch (e: SecurityException) {
+            Log.e(TAG, "Microphone permission denied", e)
+            _isListening.value = false
+            _voiceError.value = "Microphone permission is required. Please allow audio permission in settings."
         } catch (e: Exception) {
             Log.e(TAG, "SpeechRecognizer error", e)
             _isListening.value = false
-            _voiceError.value = e.localizedMessage ?: "Microphone failed to start."
+            _voiceError.value = e.localizedMessage ?: "Microphone failed to start. Please try again."
         }
+    }
+
+    private fun mapSpeechError(errorCode: Int): String? = when (errorCode) {
+        SpeechRecognizer.ERROR_CLIENT -> null
+        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech detected. Tap the Mic when you are ready to speak."
+        SpeechRecognizer.ERROR_NO_MATCH -> "Couldn't understand clearly. Tap the Mic and speak a bit louder, or type below."
+        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission is required for voice input."
+        SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
+            "Internet connection needed for speech recognition. You can also type your message."
+        SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Microphone was busy. Please tap Mic once more."
+        SpeechRecognizer.ERROR_AUDIO -> "Microphone audio error. Check if another app is using the mic."
+        else -> "Voice input error (code $errorCode). Please tap Mic again or type below."
     }
 
     fun stopListening() {
@@ -400,9 +574,9 @@ class TeacherVoiceManager(private val context: Context) {
         pulseJob = scope.launch {
             var tick = 0f
             while (isActive && _isSpeaking.value) {
-                // Smooth natural speech cadence modulated with word boundary boosts
                 val base = 0.35f + 0.35f * ((sin(tick.toDouble()) + 1.0) / 2.0).toFloat()
-                _speechPulseAmplitude.value = (_speechPulseAmplitude.value * 0.45f + base * 0.55f).coerceIn(0.1f, 1f)
+                _speechPulseAmplitude.value =
+                    (_speechPulseAmplitude.value * 0.45f + base * 0.55f).coerceIn(0.1f, 1f)
                 tick += 0.65f
                 delay(60L)
             }

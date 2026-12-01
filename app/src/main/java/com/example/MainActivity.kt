@@ -152,7 +152,7 @@ fun AuthenticatedTuitionApp(
             initializer {
                 val app = checkNotNull(this[APPLICATION_KEY])
                 val db = FirebaseFirestore.getInstance(app.getString(R.string.firestore_database_id))
-                ScannerViewModel(TuitionRepository(db), GeminiTutorRepository(), currentUserId)
+                ScannerViewModel(TuitionRepository(db), GeminiTutorRepository(app.applicationContext), currentUserId)
             }
         }
     )
@@ -167,6 +167,7 @@ fun AuthenticatedTuitionApp(
     val qaHistoryState by mainViewModel.qaHistoryState.collectAsStateWithLifecycle()
     val isSaving by mainViewModel.isSaving.collectAsStateWithLifecycle()
     val actionMessage by mainViewModel.actionMessage.collectAsStateWithLifecycle()
+    val greetingStatus by mainViewModel.greetingStatus.collectAsStateWithLifecycle()
 
     val loadedProfile = (profileState as? UiState.Success)?.data
     val books = (booksState as? UiState.Success)?.data.orEmpty()
@@ -210,6 +211,7 @@ fun AuthenticatedTuitionApp(
                         language = lang,
                         voicePreset = voice,
                         speechRate = rate,
+                        isNewProfile = loadedProfile == null,
                         onSaved = {
                             navController.navigate(AppRoutes.DASHBOARD) {
                                 popUpTo(AppRoutes.WELCOME) { inclusive = true }
@@ -222,6 +224,11 @@ fun AuthenticatedTuitionApp(
 
         composable(AppRoutes.DASHBOARD) {
             val activeProfile = loadedProfile ?: StudentProfile(userId = currentUserId, studentName = "Student")
+            androidx.compose.runtime.LaunchedEffect(profileState) {
+                if (profileState is UiState.Success) {
+                    mainViewModel.triggerLoginGreetingIfNeeded(loadedProfile, voiceManager)
+                }
+            }
             if (profileState is UiState.Error) {
                 Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
                     Text(
@@ -233,6 +240,7 @@ fun AuthenticatedTuitionApp(
                 HomeDashboardScreen(
                     profile = activeProfile,
                     books = books,
+                    greetingStatus = greetingStatus,
                     onScanBook = { navController.navigate(AppRoutes.SCANNER) },
                     onOpenLibrary = { navController.navigate(AppRoutes.LIBRARY) },
                     onContinueBook = { bookId -> navController.navigate(AppRoutes.learning(bookId)) },
@@ -282,7 +290,7 @@ fun AuthenticatedTuitionApp(
                         val db = FirebaseFirestore.getInstance(app.getString(R.string.firestore_database_id))
                         ClassroomViewModel(
                             repository = TuitionRepository(db),
-                            geminiTutor = GeminiTutorRepository(),
+                            geminiTutor = GeminiTutorRepository(app.applicationContext),
                             voiceManager = voiceManager,
                             currentUserId = currentUserId,
                             bookId = bookId
@@ -316,7 +324,7 @@ fun AuthenticatedTuitionApp(
                         val db = FirebaseFirestore.getInstance(app.getString(R.string.firestore_database_id))
                         ClassroomViewModel(
                             repository = TuitionRepository(db),
-                            geminiTutor = GeminiTutorRepository(),
+                            geminiTutor = GeminiTutorRepository(app.applicationContext),
                             voiceManager = voiceManager,
                             currentUserId = currentUserId,
                             bookId = bookId
@@ -344,7 +352,7 @@ fun AuthenticatedTuitionApp(
                         val db = FirebaseFirestore.getInstance(app.getString(R.string.firestore_database_id))
                         ClassroomViewModel(
                             repository = TuitionRepository(db),
-                            geminiTutor = GeminiTutorRepository(),
+                            geminiTutor = GeminiTutorRepository(app.applicationContext),
                             voiceManager = voiceManager,
                             currentUserId = currentUserId,
                             bookId = bookId

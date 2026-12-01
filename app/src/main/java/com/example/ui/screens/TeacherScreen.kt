@@ -100,6 +100,8 @@ fun TeacherScreen(
     val isMuted by viewModel.voiceManager.isMuted.collectAsStateWithLifecycle()
     val partialTranscript by viewModel.voiceManager.partialTranscript.collectAsStateWithLifecycle()
     val voiceError by viewModel.voiceManager.voiceError.collectAsStateWithLifecycle()
+    val isAiBusy by viewModel.isAiBusy.collectAsStateWithLifecycle()
+    val errorMessage by viewModel.errorMessage.collectAsStateWithLifecycle()
 
     var showVoiceSheet by remember { mutableStateOf(false) }
     var textInput by remember { mutableStateOf("") }
@@ -251,9 +253,18 @@ fun TeacherScreen(
                         modifier = Modifier.padding(bottom = 4.dp)
                     )
                 }
-                if (!voiceError.isNullOrBlank()) {
+                if (isAiBusy) {
                     Text(
-                        text = voiceError!!,
+                        text = "Vidya Ma'am is thinking...",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = LavenderPrimary,
+                        modifier = Modifier.padding(bottom = 4.dp)
+                    )
+                }
+                val combinedErr = errorMessage ?: voiceError
+                if (!combinedErr.isNullOrBlank()) {
+                    Text(
+                        text = combinedErr,
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.error,
                         modifier = Modifier.padding(bottom = 4.dp)

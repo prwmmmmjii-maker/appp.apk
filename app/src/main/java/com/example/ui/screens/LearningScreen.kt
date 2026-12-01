@@ -133,6 +133,7 @@ fun LearningScreen(
     val selectedSentence by viewModel.selectedSentence.collectAsStateWithLifecycle()
     val isAiBusy by viewModel.isAiBusy.collectAsStateWithLifecycle()
     val errorMessage by viewModel.errorMessage.collectAsStateWithLifecycle()
+    val voiceError by viewModel.voiceManager.voiceError.collectAsStateWithLifecycle()
 
     var hasMicPermission by remember {
         mutableStateOf(
@@ -279,7 +280,7 @@ fun LearningScreen(
                                     activeCheckPrompt = activeCheckPrompt,
                                     activeDifficultWords = activeDifficultWords,
                                     isAiBusy = isAiBusy,
-                                    errorMessage = errorMessage,
+                                    errorMessage = errorMessage ?: voiceError,
                                     questionInput = questionInput,
                                     onQuestionInputChange = { questionInput = it },
                                     onMicClick = {
@@ -428,6 +429,22 @@ fun LearningScreen(
                                                 CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
                                                 Spacer(Modifier.width(8.dp))
                                                 Text("Vidya Ma'am is thinking...", style = MaterialTheme.typography.labelMedium)
+                                            }
+                                        }
+                                        val topAlert = errorMessage ?: voiceError
+                                        if (!topAlert.isNullOrBlank()) {
+                                            Spacer(Modifier.height(8.dp))
+                                            Surface(
+                                                color = MaterialTheme.colorScheme.errorContainer,
+                                                shape = RoundedCornerShape(10.dp),
+                                                modifier = Modifier.fillMaxWidth()
+                                            ) {
+                                                Text(
+                                                    text = topAlert,
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = MaterialTheme.colorScheme.error,
+                                                    modifier = Modifier.padding(10.dp)
+                                                )
                                             }
                                         }
                                     }
@@ -845,8 +862,16 @@ private fun TeachingPane(
                                 else if (isPaused) viewModel.voiceManager.resumeSpeaking()
                                 else viewModel.voiceManager.replayLast()
                             }) {
-                                Text(if (isSpeaking) "Pause" else "Replay")
+                                Text(if (isSpeaking) "Pause" else if (isPaused) "Resume" else "Replay")
                             }
+                        }
+                        if (!errorMessage.isNullOrBlank()) {
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                text = errorMessage,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.error
+                            )
                         }
                     }
                 }

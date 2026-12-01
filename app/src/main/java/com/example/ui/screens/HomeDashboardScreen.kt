@@ -59,11 +59,13 @@ import com.example.ui.theme.LavenderPrimary
 import com.example.ui.theme.SoftBlueAccent
 import com.example.ui.theme.SoftBlueContainer
 import com.example.ui.theme.WarmAmber
+import com.example.viewmodel.GreetingStatus
 
 @Composable
 fun HomeDashboardScreen(
     profile: StudentProfile,
     books: List<ScannedBook>,
+    greetingStatus: GreetingStatus = GreetingStatus.IDLE,
     onScanBook: () -> Unit,
     onOpenLibrary: () -> Unit,
     onContinueBook: (String) -> Unit,
@@ -97,6 +99,21 @@ fun HomeDashboardScreen(
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                        if (greetingStatus == GreetingStatus.PLAYING) {
+                            Spacer(Modifier.height(4.dp))
+                            Surface(
+                                color = LavenderContainer,
+                                shape = RoundedCornerShape(50),
+                                modifier = Modifier.testTag("login_greeting_playing_badge")
+                            ) {
+                                Text(
+                                    text = "Vidya Ma'am is greeting you...",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = LavenderPrimary,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp)
+                                )
+                            }
+                        }
                     }
                     IconButton(
                         onClick = onOpenSettings,

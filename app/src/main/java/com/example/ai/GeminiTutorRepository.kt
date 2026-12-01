@@ -1,6 +1,9 @@
 package com.example.ai
 
+import android.content.Context
 import android.graphics.Bitmap
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.util.Log
 import com.example.model.BlockType
 import com.example.model.BookParagraph
@@ -17,10 +20,27 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
+import java.io.IOException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 
 private const val TAG = "GeminiTutorRepo"
 private const val MODEL_NAME = "gemini-3.8-flash"
-private const val TIMEOUT_MS = 60_000L
+private const val SCAN_TIMEOUT_MS = 45_000L
+private const val TUTOR_TIMEOUT_MS = 40_000L
+
+enum class PageReadabilityStatus {
+    CLEAR,
+    ROTATE_90_CW,
+    ROTATE_180,
+    ROTATE_270_CW,
+    BLURRY_OR_UNREADABLE;
+
+    companion object {
+        fun fromRaw(raw: String?): PageReadabilityStatus =
+            entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: CLEAR
+    }
+}
 
 data class AnalyzedBlock(
     val blockType: BlockType,
@@ -33,6 +53,8 @@ data class AnalyzedBlock(
 )
 
 data class AnalyzedPageResult(
+    val readabilityStatus: PageReadabilityStatus,
+    val readabilityIssue: String?,
     val bookTitleSuggestion: String,
     val subject: String,
     val chapterTitle: String,
@@ -58,7 +80,7 @@ data class ReadingEvaluationResult(
 )
 
 data class TeacherConversationResult(
-    val intent: String, // EXPLAIN_AGAIN, GIVE_EXAMPLE, NEXT_PARAGRAPH, READ_SENTENCE, YES_UNDERSTOOD, NO_REPEAT, ANSWER_QUESTION
+    val intent: String,
     val spokenReply: String,
     val flagDifficultTopic: Boolean
 )
@@ -69,50 +91,59 @@ data class ChapterRevisionResult(
     val homeworkHelp: String
 )
 
-class GeminiTutorRepository {
+class GeminiTutorRepository(
+    private val appContext: Context? = null
+) {
 
     private val pageScanSchema = Schema.obj(
         properties = mapOf(
-            "bookTitleSuggestion" to Schema.string("Best inferred textbook title or topic"),
+            "readabilityStatus" to Schema.enumeration(
+                listOf("CLEAR", "ROTATE_90_CW", "ROTATE_180", "ROTATE_270_CW", "BLURRY_OR_UNREADABLE"),
+                description = "Whether text is upright & readable (CLEAR), needs clockwise rotation to become upright (ROTATE_90_CW, ROTATE_180, ROTATE_270_CW), or is too blurry/unreadable (BLURRY_OR_UNREADABLE)"
+            ),
+            "readabilityIssue" to Schema.string(
+                description = "Short explanation if blurry, dark, cropped, or unreadable, else null",
+                nullable = true
+            ),
+            "bookTitleSuggestion" to Schema.string("Textbook title or main topic printed on page, or 'Scanned Textbook' if not visible"),
             "subject" to Schema.string("Subject such as Science, Mathematics, Social Studies, English, Hindi"),
-            "chapterTitle" to Schema.string("Detected chapter title on this page"),
-            "detectedPageNumber" to Schema.integer("Printed page number on the page, or fallback order number"),
-            "rawText" to Schema.string("Full clean printed text extracted in exact top-to-bottom reading order"),
-            "diagramsSummary" to Schema.string("Description of diagrams/figures on this page if any, else empty", nullable = true),
-            "tablesSummary" to Schema.string("Summary of any tables on this page if any, else empty", nullable = true),
-            "exercises" to Schema.array(Schema.string(), "List of exercise/homework questions detected on this page"),
+            "chapterTitle" to Schema.string("Detected chapter name/heading on this page, or 'Chapter 1' if not shown"),
+            "detectedPageNumber" to Schema.integer("Printed page number visible on the page, or fallback scan order"),
+            "diagramsSummary" to Schema.string("Concise description of labeled diagrams/figures on this page if present, else null", nullable = true),
+            "tablesSummary" to Schema.string("Summary of tables on this page if present, else null", nullable = true),
+            "exercises" to Schema.array(Schema.string(), "Exact exercise/homework questions visible on this page"),
             "blocks" to Schema.array(
                 items = Schema.obj(
                     properties = mapOf(
                         "blockType" to Schema.enumeration(listOf("HEADING", "PARAGRAPH", "DIAGRAM", "TABLE", "EXERCISE")),
-                        "text" to Schema.string("Exact paragraph, heading, diagram caption, table text, or exercise text"),
-                        "difficultWords" to Schema.array(Schema.string(), "2 to 4 difficult words with simple meaning, format 'Word - simple meaning'"),
+                        "text" to Schema.string("Verbatim printed text of this block in exact original spelling and punctuation"),
+                        "difficultWords" to Schema.array(Schema.string(), "1 to 3 difficult words from this block in 'Word - simple meaning' format"),
                         "bboxTop" to Schema.double("Normalized top coordinate 0..1000"),
                         "bboxLeft" to Schema.double("Normalized left coordinate 0..1000"),
                         "bboxBottom" to Schema.double("Normalized bottom coordinate 0..1000"),
                         "bboxRight" to Schema.double("Normalized right coordinate 0..1000")
                     )
                 ),
-                description = "Sequential teaching blocks in exact top-to-bottom reading order"
+                description = "All blocks on this single page in strict top-to-bottom reading order"
             )
         ),
-        optionalProperties = listOf("diagramsSummary", "tablesSummary")
+        optionalProperties = listOf("readabilityIssue", "diagramsSummary", "tablesSummary")
     )
 
     private val explanationSchema = Schema.obj(
         properties = mapOf(
-            "explanation" to Schema.string("Warm, clear female tuition teacher explanation tailored to student's class, board, and language"),
-            "everydayExample" to Schema.string("Relatable everyday life example suitable for an Indian school student"),
-            "checkPrompt" to Schema.string("Friendly encouraging question asking if the student understood"),
-            "difficultWords" to Schema.array(Schema.string(), "Key difficult words with meanings and mini examples")
+            "explanation" to Schema.string("Warm, slow, crystal-clear spoken explanation of ONLY this exact paragraph"),
+            "everydayExample" to Schema.string("One concrete everyday-life example for an Indian school student"),
+            "checkPrompt" to Schema.string("Warm check-in question asking if the student understood"),
+            "difficultWords" to Schema.array(Schema.string(), "Key difficult words from the paragraph with simple meanings")
         )
     )
 
     private val readingEvalSchema = Schema.obj(
         properties = mapOf(
-            "completedReading" to Schema.boolean("True if the student read most or all of the paragraph aloud"),
-            "feedback" to Schema.string("Warm, encouraging female tuition teacher response acknowledging their reading"),
-            "correctedWordTip" to Schema.string("Polite pronunciation or missed-word tip if needed, else null", nullable = true)
+            "completedReading" to Schema.boolean("True if the student read most/all of the paragraph or indicated they finished"),
+            "feedback" to Schema.string("Warm, encouraging spoken praise from Vidya Ma'am"),
+            "correctedWordTip" to Schema.string("Gentle, polite pronunciation tip if needed, else null", nullable = true)
         ),
         optionalProperties = listOf("correctedWordTip")
     )
@@ -122,16 +153,16 @@ class GeminiTutorRepository {
             "intent" to Schema.enumeration(
                 listOf("EXPLAIN_AGAIN", "GIVE_EXAMPLE", "NEXT_PARAGRAPH", "READ_SENTENCE", "YES_UNDERSTOOD", "NO_REPEAT", "ANSWER_QUESTION")
             ),
-            "spokenReply" to Schema.string("Natural, warm, slow and clear spoken reply from the female tuition teacher"),
-            "flagDifficultTopic" to Schema.boolean("True if the student seems confused or struggled with this topic")
+            "spokenReply" to Schema.string("Natural, warm, conversational reply grounded in the current textbook page and paragraph"),
+            "flagDifficultTopic" to Schema.boolean("True if the student asked for simpler explanation or struggled")
         )
     )
 
     private val revisionSchema = Schema.obj(
         properties = mapOf(
-            "summary" to Schema.string("Simple, structured chapter summary with bullet points"),
-            "quickRecap" to Schema.string("Short 4-5 sentence quick recap for fast revision"),
-            "homeworkHelp" to Schema.string("Step-by-step solutions/explanations for textbook exercises, or key practice Q&As")
+            "summary" to Schema.string("Structured chapter summary covering only what is in the scanned chapter"),
+            "quickRecap" to Schema.string("Short 4-5 sentence quick memory recap"),
+            "homeworkHelp" to Schema.string("Step-by-step explanations and answers for the textbook exercises")
         )
     )
 
@@ -139,8 +170,19 @@ class GeminiTutorRepository {
         Firebase.ai.generativeModel(
             modelName = MODEL_NAME,
             generationConfig = generationConfig {
+                temperature = 0.0f
                 responseMimeType = "application/json"
                 responseSchema = pageScanSchema
+            },
+            systemInstruction = content {
+                text(
+                    "You are a precision textbook OCR and educational layout parser. " +
+                        "STRICT RULES: Extract ONLY exact printed words visible in the single provided page image. " +
+                        "NEVER invent missing words, NEVER guess blurry words, and NEVER skip paragraphs. " +
+                        "Preserve original spelling, punctuation, numbers, and exact top-to-bottom reading order. " +
+                        "If the page is rotated or upside down, report ROTATE_90_CW / ROTATE_180 / ROTATE_270_CW in readabilityStatus. " +
+                        "If the photo is too blurry, dark, or cropped to read reliably, set readabilityStatus to BLURRY_OR_UNREADABLE with an empty blocks array and explain why in readabilityIssue."
+                )
             }
         )
     }
@@ -149,8 +191,17 @@ class GeminiTutorRepository {
         Firebase.ai.generativeModel(
             modelName = MODEL_NAME,
             generationConfig = generationConfig {
+                temperature = 0.35f
                 responseMimeType = "application/json"
                 responseSchema = explanationSchema
+            },
+            systemInstruction = content {
+                text(
+                    "You are Vidya Ma'am, an experienced, patient female Indian tuition teacher. " +
+                        "Explain strictly the exact recognized textbook paragraph provided — never drift to unrelated topics. " +
+                        "Speak naturally in warm Indian English, pure conversational Hindi (Devanagari), or Hinglish depending on the requested language. " +
+                        "Match vocabulary to the student's class and board."
+                )
             }
         )
     }
@@ -159,6 +210,7 @@ class GeminiTutorRepository {
         Firebase.ai.generativeModel(
             modelName = MODEL_NAME,
             generationConfig = generationConfig {
+                temperature = 0.3f
                 responseMimeType = "application/json"
                 responseSchema = readingEvalSchema
             }
@@ -169,8 +221,17 @@ class GeminiTutorRepository {
         Firebase.ai.generativeModel(
             modelName = MODEL_NAME,
             generationConfig = generationConfig {
+                temperature = 0.4f
                 responseMimeType = "application/json"
                 responseSchema = conversationSchema
+            },
+            systemInstruction = content {
+                text(
+                    "You are Vidya Ma'am, a patient, warm female Indian school tuition teacher. " +
+                        "Always answer strictly using the provided current textbook page, chapter, and paragraph context. " +
+                        "Never invent unrelated textbook facts or randomly switch topics. " +
+                        "If the student speaks or writes in Hindi, answer fluently in natural Hindi (Devanagari)."
+                )
             }
         )
     }
@@ -179,10 +240,23 @@ class GeminiTutorRepository {
         Firebase.ai.generativeModel(
             modelName = MODEL_NAME,
             generationConfig = generationConfig {
+                temperature = 0.3f
                 responseMimeType = "application/json"
                 responseSchema = revisionSchema
             }
         )
+    }
+
+    private fun ensureOnline() {
+        val ctx = appContext ?: return
+        val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        val activeNetwork = cm.activeNetwork
+            ?: throw IOException("No internet connection. Please connect to Wi-Fi or mobile data and try again.")
+        val caps = cm.getNetworkCapabilities(activeNetwork)
+            ?: throw IOException("No internet connection. Please connect to Wi-Fi or mobile data and try again.")
+        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+            throw IOException("Internet access is currently unavailable. Please check your connection.")
+        }
     }
 
     suspend fun analyzeTextbookPage(
@@ -191,17 +265,23 @@ class GeminiTutorRepository {
         profile: StudentProfile
     ): Result<AnalyzedPageResult> {
         return try {
+            ensureOnline()
             val promptText = """
-                You are an expert OCR and textbook organizer for an Indian Class ${profile.studentClass} (${profile.board}) student.
-                Carefully read this scanned textbook page (scan order #$pageOrder).
-                1. Extract all printed text in exact top-to-bottom reading order. Never skip paragraphs.
-                2. Identify headings, paragraphs, diagrams, tables, and exercises as sequential blocks.
-                3. Provide normalized bounding boxes (0 to 1000 for top, left, bottom, right) for each block on the page image.
-                4. Identify 2 to 4 difficult words per paragraph with very simple meanings suitable for Class ${profile.studentClass}.
-                5. If the printed page number is visible use it, otherwise use $pageOrder.
+                Class: ${profile.studentClass} (${profile.board} board). Scan sequence #$pageOrder.
+                Inspect this single textbook page image carefully:
+                1. First check orientation & clarity:
+                   - If upright & clearly readable: readabilityStatus = "CLEAR".
+                   - If rotated 90° counter-clockwise (needs 90° clockwise turn to read upright): "ROTATE_90_CW".
+                   - If upside down (needs 180° turn): "ROTATE_180".
+                   - If rotated 90° clockwise (needs 270° clockwise turn): "ROTATE_270_CW".
+                   - If blurry, out of focus, too dark, or cut off: "BLURRY_OR_UNREADABLE".
+                2. If readable, extract EVERY printed block verbatim in exact top-to-bottom order (HEADING, PARAGRAPH, DIAGRAM, TABLE, EXERCISE).
+                3. Do NOT invent or guess missing words. Preserve exact printed spelling and punctuation.
+                4. Read the exact printed page number if visible, otherwise use $pageOrder.
+                5. Provide normalized bounding boxes (0..1000) and 1-3 difficult words per paragraph.
             """.trimIndent()
 
-            val response = withTimeout(TIMEOUT_MS) {
+            val response = withTimeout(SCAN_TIMEOUT_MS) {
                 pageScanModel.generateContent(
                     content {
                         image(bitmap)
@@ -209,8 +289,11 @@ class GeminiTutorRepository {
                     }
                 )
             }
-            val jsonStr = response.text ?: throw IllegalStateException("Gemini returned empty response for page scan.")
+            val jsonStr = response.text ?: throw IllegalStateException("Gemini returned an empty response for page #$pageOrder.")
             val json = JSONObject(jsonStr)
+            val status = PageReadabilityStatus.fromRaw(json.optString("readabilityStatus"))
+            val issue = json.optString("readabilityIssue", "").takeIf { it.isNotBlank() && it != "null" }
+
             val blocksJson = json.optJSONArray("blocks")
             val blocks = mutableListOf<AnalyzedBlock>()
             if (blocksJson != null) {
@@ -218,7 +301,9 @@ class GeminiTutorRepository {
                     val item = blocksJson.getJSONObject(i)
                     val wordsArr = item.optJSONArray("difficultWords")
                     val words = if (wordsArr != null) {
-                        (0 until wordsArr.length()).map { wordsArr.getString(it) }
+                        (0 until wordsArr.length()).mapNotNull { idx ->
+                            wordsArr.optString(idx)?.takeIf { w -> w.isNotBlank() }
+                        }
                     } else emptyList()
                     val text = item.optString("text", "").trim()
                     if (text.isNotEmpty()) {
@@ -236,22 +321,26 @@ class GeminiTutorRepository {
                     }
                 }
             }
-            val rawText = json.optString("rawText", "").ifBlank {
-                blocks.joinToString("\n\n") { it.text }
-            }
-            if (blocks.isEmpty() && rawText.isNotBlank()) {
-                blocks.add(
-                    AnalyzedBlock(
-                        blockType = BlockType.PARAGRAPH,
-                        text = rawText,
-                        difficultWords = emptyList(),
-                        bboxTop = 80.0,
-                        bboxLeft = 60.0,
-                        bboxBottom = 900.0,
-                        bboxRight = 940.0
+
+            if (status == PageReadabilityStatus.CLEAR && blocks.isEmpty()) {
+                return Result.success(
+                    AnalyzedPageResult(
+                        readabilityStatus = PageReadabilityStatus.BLURRY_OR_UNREADABLE,
+                        readabilityIssue = issue ?: "Could not find clear printed textbook text on this photo. Please take a closer, sharper photo.",
+                        bookTitleSuggestion = "Scanned Textbook",
+                        subject = "General",
+                        chapterTitle = "Chapter 1",
+                        detectedPageNumber = pageOrder,
+                        rawText = "",
+                        diagramsSummary = null,
+                        tablesSummary = null,
+                        exercises = emptyList(),
+                        blocks = emptyList()
                     )
                 )
             }
+
+            val rawText = blocks.joinToString("\n\n") { it.text }
             val exArr = json.optJSONArray("exercises")
             val exercises = if (exArr != null) {
                 (0 until exArr.length()).mapNotNull { idx -> exArr.optString(idx)?.takeIf { it.isNotBlank() } }
@@ -259,6 +348,8 @@ class GeminiTutorRepository {
 
             Result.success(
                 AnalyzedPageResult(
+                    readabilityStatus = status,
+                    readabilityIssue = issue,
                     bookTitleSuggestion = json.optString("bookTitleSuggestion", "Scanned Textbook").ifBlank { "Scanned Textbook" },
                     subject = json.optString("subject", "General").ifBlank { "General" },
                     chapterTitle = json.optString("chapterTitle", "Chapter 1").ifBlank { "Chapter 1" },
@@ -270,14 +361,11 @@ class GeminiTutorRepository {
                     blocks = blocks
                 )
             )
-        } catch (e: TimeoutCancellationException) {
-            Log.e(TAG, "Page analysis timed out", e)
-            Result.failure(Exception("Scanning page timed out. Please check your internet and try again."))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to analyze textbook page", e)
-            Result.failure(e)
+            Log.e(TAG, "Failed to analyze textbook page #$pageOrder", e)
+            Result.failure(mapGeminiError(e, "Could not recognize page #$pageOrder"))
         }
     }
 
@@ -289,36 +377,31 @@ class GeminiTutorRepository {
         simplerMode: Boolean = false
     ): Result<ParagraphExplanationResult> {
         return try {
+            ensureOnline()
             val langInstruction = when (language) {
-                TeachingLanguage.ENGLISH -> "Respond in warm, simple Indian English."
-                TeachingLanguage.HINDI -> "Respond in simple, natural conversational Hindi (Devanagari script) while keeping technical textbook terms clear."
-                TeachingLanguage.HINGLISH -> "Respond in natural Hinglish (friendly mix of simple English and conversational Hindi, just like a caring Indian tuition teacher)."
+                TeachingLanguage.ENGLISH -> "Speak in warm, slow, natural Indian English."
+                TeachingLanguage.HINDI -> "Speak in simple, natural conversational Hindi (Devanagari script) while keeping technical textbook terms clear."
+                TeachingLanguage.HINGLISH -> "Speak in natural Hinglish (warm mix of simple English and conversational Hindi like an Indian tuition teacher)."
             }
             val depthNote = if (simplerMode) {
-                "The student said they didn't fully understand yet! Explain AGAIN using MUCH simpler words, shorter sentences, and a brand-new super easy everyday example."
+                "The student did not understand yet. Re-explain using MUCH simpler words, shorter sentences, and a brand-new everyday example."
             } else {
-                "Explain clearly, patiently, and warmly like an experienced female Indian tuition teacher."
+                "Explain ONLY this exact paragraph clearly in 2-4 warm spoken sentences."
             }
             val prompt = """
-                You are Vidya Ma'am, a kind, patient, encouraging female tuition teacher teaching ${profile.studentName} (Class ${profile.studentClass}, ${profile.board} board).
-                Book: "${book.title}" (${book.subject}), Page ${paragraph.pageNumber}.
+                Student: ${profile.studentName} (Class ${profile.studentClass}, ${profile.board} board).
+                Textbook: "${book.title}" (${book.subject}), Page ${paragraph.pageNumber}.
                 $langInstruction
                 $depthNote
 
-                Current textbook ${paragraph.blockType.lowercase()}:
+                EXACT RECOGNIZED ${paragraph.blockType}:
                 "${paragraph.text}"
-
-                Return JSON with:
-                - explanation: Clear spoken-style explanation of this exact text (2-4 warm sentences, never robotic, easy to listen to aloud).
-                - everydayExample: One concrete everyday-life example from Indian daily life (kitchen, garden, school, cricket, etc.) that makes this crystal clear.
-                - checkPrompt: A warm question checking if they understood (e.g., asking if they understood this concept or want another example).
-                - difficultWords: 2-4 difficult words from the text with simple meanings and mini examples.
             """.trimIndent()
 
-            val response = withTimeout(TIMEOUT_MS) {
+            val response = withTimeout(TUTOR_TIMEOUT_MS) {
                 explanationModel.generateContent(prompt)
             }
-            val jsonStr = response.text ?: throw IllegalStateException("Empty explanation from Gemini.")
+            val jsonStr = response.text ?: throw IllegalStateException("Gemini returned an empty explanation.")
             val json = JSONObject(jsonStr)
             val wordsArr = json.optJSONArray("difficultWords")
             val words = if (wordsArr != null) {
@@ -333,14 +416,11 @@ class GeminiTutorRepository {
                     difficultWords = words
                 )
             )
-        } catch (e: TimeoutCancellationException) {
-            Log.e(TAG, "Explanation timed out", e)
-            Result.failure(Exception("Teacher response timed out. Please try again."))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "Failed to generate explanation", e)
-            Result.failure(e)
+            Result.failure(mapGeminiError(e, "Failed to get Vidya Ma'am's explanation"))
         }
     }
 
@@ -351,27 +431,26 @@ class GeminiTutorRepository {
         language: TeachingLanguage
     ): Result<ReadingEvaluationResult> {
         return try {
+            ensureOnline()
             val langHint = when (language) {
-                TeachingLanguage.ENGLISH -> "simple Indian English"
-                TeachingLanguage.HINDI -> "simple Hindi"
+                TeachingLanguage.ENGLISH -> "warm Indian English"
+                TeachingLanguage.HINDI -> "simple Hindi (Devanagari)"
                 TeachingLanguage.HINGLISH -> "friendly Hinglish"
             }
             val prompt = """
-                You are Vidya Ma'am, a patient female tuition teacher.
-                Student ${profile.studentName} (Class ${profile.studentClass}) was asked to read this paragraph aloud:
-                Expected text: "$expectedParagraph"
-                What the microphone heard: "$spokenTranscript"
+                You are Vidya Ma'am, a patient female Indian tuition teacher.
+                Student ${profile.studentName} (Class ${profile.studentClass}) just read this paragraph aloud:
+                Expected: "$expectedParagraph"
+                Heard: "$spokenTranscript"
 
-                Respond in $langHint.
-                Never embarrass the student. Praise their effort warmly.
-                If they read at least a substantial part or finished reading, set completedReading = true and give warm praise before explaining.
-                If it's very short/incomplete, gently encourage them to finish or offer to read it together, or if they said "done"/"read"/"next", treat as completedReading = true.
+                Reply in $langHint in 1-2 short warm sentences.
+                Set completedReading = true if they read most/all of it or said done/next/finish, else false with gentle encouragement.
             """.trimIndent()
 
-            val response = withTimeout(TIMEOUT_MS) {
+            val response = withTimeout(TUTOR_TIMEOUT_MS) {
                 readingEvalModel.generateContent(prompt)
             }
-            val jsonStr = response.text ?: throw IllegalStateException("Empty reading evaluation.")
+            val jsonStr = response.text ?: throw IllegalStateException("Empty reading evaluation response.")
             val json = JSONObject(jsonStr)
             val tip = json.optString("correctedWordTip", "").takeIf { it.isNotBlank() && it != "null" }
             Result.success(
@@ -381,19 +460,18 @@ class GeminiTutorRepository {
                     correctedWordTip = tip
                 )
             )
-        } catch (e: TimeoutCancellationException) {
-            Result.failure(Exception("Evaluation timed out. Please try again."))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "Failed reading evaluation", e)
-            Result.failure(e)
+            Result.failure(mapGeminiError(e, "Could not evaluate reading"))
         }
     }
 
     suspend fun answerStudentMessage(
         studentMessage: String,
         currentParagraph: BookParagraph?,
+        currentPageText: String,
         chapterTitle: String,
         book: ScannedBook,
         profile: StudentProfile,
@@ -401,42 +479,43 @@ class GeminiTutorRepository {
         recentQa: List<QaHistoryEntry>
     ): Result<TeacherConversationResult> {
         return try {
-            val langInstruction = when (language) {
+            ensureOnline()
+            val hasDevanagari = studentMessage.any { it in '\u0900'..'\u097F' }
+            val effectiveLang = if (hasDevanagari) TeachingLanguage.HINDI else language
+            val langInstruction = when (effectiveLang) {
                 TeachingLanguage.ENGLISH -> "Reply in warm, clear Indian English."
-                TeachingLanguage.HINDI -> "Reply in simple, natural Hindi (Devanagari)."
-                TeachingLanguage.HINGLISH -> "Reply in natural Hinglish (friendly mix of simple English and Hindi, like an Indian tuition Didi/Ma'am)."
+                TeachingLanguage.HINDI -> "Reply fluently in simple, natural Hindi (Devanagari script)."
+                TeachingLanguage.HINGLISH -> "Reply in natural Hinglish (friendly mix of simple English and Hindi)."
             }
-            val historySnippet = recentQa.take(4).joinToString("\n") {
-                "Student asked: ${it.question}\nMa'am answered: ${it.answer}"
-            }
+            val scopedQa = recentQa
+                .filter { it.bookId == book.id && (currentParagraph == null || it.chapterId == currentParagraph.chapterId) }
+                .take(4)
+                .joinToString("\n") { "Student: ${it.question}\nMa'am: ${it.answer}" }
+
             val paraContext = currentParagraph?.let {
                 "Current Page ${it.pageNumber}, Paragraph #${it.orderIndex + 1}: \"${it.text}\""
-            } ?: "General study discussion on ${book.title}"
+            } ?: "Book: ${book.title}"
+
+            val pageExcerpt = currentPageText.take(2500)
 
             val prompt = """
-                You are Vidya Ma'am, a kind, patient female tuition teacher teaching ${profile.studentName} (Class ${profile.studentClass}, ${profile.board}).
+                Student: ${profile.studentName} (Class ${profile.studentClass}, ${profile.board}).
                 Book: "${book.title}" (${book.subject}), Chapter: "$chapterTitle".
                 $paraContext
-                Recent Q&A memory:
-                $historySnippet
+                Full Current Page Text Context:
+                $pageExcerpt
 
-                Student just said: "$studentMessage"
+                Recent Q&A in this chapter:
+                $scopedQa
 
-                Classify the student's intent into one of:
-                - EXPLAIN_AGAIN (wants current paragraph explained again / simpler)
-                - GIVE_EXAMPLE (wants an everyday example)
-                - NEXT_PARAGRAPH (wants to move to next paragraph)
-                - READ_SENTENCE (asks you to read the sentence/paragraph for them)
-                - YES_UNDERSTOOD (confirms they understood, e.g., "yes", "haan", "samajh gaya", "okay")
-                - NO_REPEAT (says "no", "nahi", "didn't understand")
-                - ANSWER_QUESTION (asks any question/doubt in English, Hindi, or Hinglish, or taps a sentence to ask)
+                Student said: "$studentMessage"
 
+                Classify intent as EXPLAIN_AGAIN, GIVE_EXAMPLE, NEXT_PARAGRAPH, READ_SENTENCE, YES_UNDERSTOOD, NO_REPEAT, or ANSWER_QUESTION.
                 $langInstruction
-                Always keep the exact context of the current paragraph so after answering a doubt, gently bring the student back to the lesson.
-                Keep spokenReply warm, conversational, and concise (2-5 sentences) so it sounds great read aloud!
+                Stay strictly grounded in the recognized textbook text above. Keep spokenReply concise (2-4 natural spoken sentences).
             """.trimIndent()
 
-            val response = withTimeout(TIMEOUT_MS) {
+            val response = withTimeout(TUTOR_TIMEOUT_MS) {
                 conversationModel.generateContent(prompt)
             }
             val jsonStr = response.text ?: throw IllegalStateException("Empty conversation reply.")
@@ -448,13 +527,11 @@ class GeminiTutorRepository {
                     flagDifficultTopic = json.optBoolean("flagDifficultTopic", false)
                 )
             )
-        } catch (e: TimeoutCancellationException) {
-            Result.failure(Exception("Teacher took too long to respond. Please ask again."))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "Conversation error", e)
-            Result.failure(e)
+            Result.failure(mapGeminiError(e, "Vidya Ma'am could not answer right now"))
         }
     }
 
@@ -466,6 +543,7 @@ class GeminiTutorRepository {
         language: TeachingLanguage
     ): Result<ChapterRevisionResult> {
         return try {
+            ensureOnline()
             val langInstruction = when (language) {
                 TeachingLanguage.ENGLISH -> "Write in clear, simple English."
                 TeachingLanguage.HINDI -> "Write in clear, simple Hindi (Devanagari)."
@@ -473,28 +551,23 @@ class GeminiTutorRepository {
             }
             val combinedText = chapterTexts.joinToString("\n\n").take(12000)
             val exerciseText = if (exercises.isEmpty()) {
-                "No explicit exercise list was extracted; create 3 helpful practice homework questions from this chapter with step-by-step solutions."
+                "Create 3 helpful practice questions strictly based on the scanned chapter content above with step-by-step answers."
             } else {
                 "Textbook exercises:\n" + exercises.joinToString("\n") { "- $it" }
             }
 
             val prompt = """
-                You are Vidya Ma'am preparing revision notes for ${profile.studentName} (Class ${profile.studentClass}, ${profile.board}).
+                Student: ${profile.studentName} (Class ${profile.studentClass}, ${profile.board}).
                 Chapter: "$chapterTitle"
                 $langInstruction
 
-                Chapter Content:
+                Scanned Chapter Content:
                 $combinedText
 
                 $exerciseText
-
-                Return JSON with:
-                - summary: Clear, student-friendly chapter summary with key concepts and bullet points.
-                - quickRecap: Short 4-5 line quick memory recap.
-                - homeworkHelp: Step-by-step explanations and answers for the textbook exercises.
             """.trimIndent()
 
-            val response = withTimeout(TIMEOUT_MS) {
+            val response = withTimeout(SCAN_TIMEOUT_MS) {
                 revisionModel.generateContent(prompt)
             }
             val jsonStr = response.text ?: throw IllegalStateException("Empty revision response.")
@@ -506,13 +579,27 @@ class GeminiTutorRepository {
                     homeworkHelp = json.getString("homeworkHelp")
                 )
             )
-        } catch (e: TimeoutCancellationException) {
-            Result.failure(Exception("Revision generation timed out. Please retry."))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "Chapter revision error", e)
-            Result.failure(e)
+            Result.failure(mapGeminiError(e, "Failed to generate chapter revision"))
+        }
+    }
+
+    private fun mapGeminiError(e: Exception, prefix: String): Exception {
+        val msg = e.message.orEmpty()
+        return when {
+            e is TimeoutCancellationException || e is SocketTimeoutException ->
+                Exception("$prefix: Gemini request timed out. Please check your internet speed and retry.")
+            e is UnknownHostException || e is IOException ->
+                Exception(e.message ?: "$prefix: Network connection error. Please check your internet.")
+            msg.contains("403", ignoreCase = true) || msg.contains("appcheck", ignoreCase = true) || msg.contains("attestation", ignoreCase = true) ->
+                Exception("$prefix: Firebase App Check verification failed (HTTP 403). Please ensure you are using a genuine build and internet is active.")
+            msg.contains("429", ignoreCase = true) || msg.contains("quota", ignoreCase = true) || msg.contains("RESOURCE_EXHAUSTED", ignoreCase = true) ->
+                Exception("$prefix: AI service is busy right now. Please wait a few seconds and try again.")
+            else ->
+                Exception("$prefix: ${e.localizedMessage ?: "Unexpected Gemini AI error."}")
         }
     }
 }
