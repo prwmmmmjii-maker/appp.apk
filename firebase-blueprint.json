@@ -1,0 +1,191 @@
+{
+  "entities": {
+    "StudentProfile": {
+      "title": "StudentProfile",
+      "description": "Personal student profile, preferences, and intelligent learning memory.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID of the student." },
+        "studentName": { "type": "string", "description": "Student display name." },
+        "studentClass": { "type": "integer", "description": "School class from 1 to 12." },
+        "board": { "type": "string", "description": "Education board (CBSE, ICSE, State Board, IB, Other)." },
+        "preferredLanguage": { "type": "string", "enum": ["English", "Hindi", "Hinglish"] },
+        "preferredVoice": { "type": "string", "description": "Selected AI female teacher voice preset." },
+        "speechRate": { "type": "number", "description": "TTS voice speed multiplier (0.5 to 2.0)." },
+        "lastBookId": { "type": "string", "description": "ID of last studied book." },
+        "lastChapterId": { "type": "string", "description": "ID of last studied chapter." },
+        "lastPageIndex": { "type": "integer", "description": "Last studied page number." },
+        "lastParagraphIndex": { "type": "integer", "description": "Last studied paragraph orderIndex." },
+        "lastTeachingStep": { "type": "string", "description": "Last step in step-by-step teaching flow." },
+        "lastBookTitle": { "type": "string", "description": "Title of last studied book." },
+        "lastChapterTitle": { "type": "string", "description": "Title of last studied chapter." },
+        "totalStudySeconds": { "type": "integer", "description": "Cumulative study duration in seconds." },
+        "completedParagraphsCount": { "type": "integer", "description": "Total paragraphs completed." },
+        "completedPagesCount": { "type": "integer", "description": "Total pages completed." },
+        "completedChaptersCount": { "type": "integer", "description": "Total chapters completed." },
+        "difficultTopics": { "type": "array", "description": "Topics marked difficult by student or teacher." },
+        "recentQuestions": { "type": "array", "description": "Recent questions asked by the student." },
+        "revisionTopics": { "type": "array", "description": "Topics flagged for revision." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp of creation." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp of last update." }
+      },
+      "required": [
+        "userId", "studentName", "studentClass", "board", "preferredLanguage",
+        "preferredVoice", "speechRate", "totalStudySeconds", "completedParagraphsCount",
+        "completedPagesCount", "completedChaptersCount", "difficultTopics",
+        "recentQuestions", "revisionTopics", "createdAt", "updatedAt"
+      ]
+    },
+    "ScannedBook": {
+      "title": "ScannedBook",
+      "description": "A textbook scanned and organized by the student.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "title": { "type": "string" },
+        "subject": { "type": "string" },
+        "studentClass": { "type": "integer" },
+        "board": { "type": "string" },
+        "totalPages": { "type": "integer" },
+        "completedPages": { "type": "integer" },
+        "totalParagraphs": { "type": "integer" },
+        "completedParagraphs": { "type": "integer" },
+        "coverImagePath": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId", "title", "subject", "studentClass", "board",
+        "totalPages", "completedPages", "totalParagraphs", "completedParagraphs",
+        "createdAt", "updatedAt"
+      ]
+    },
+    "BookChapter": {
+      "title": "BookChapter",
+      "description": "A chapter organized inside a scanned textbook.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "bookId": { "type": "string" },
+        "chapterNumber": { "type": "integer" },
+        "title": { "type": "string" },
+        "summary": { "type": "string" },
+        "quickRecap": { "type": "string" },
+        "homeworkHelp": { "type": "string" },
+        "completed": { "type": "boolean" },
+        "totalParagraphs": { "type": "integer" },
+        "completedParagraphs": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId", "bookId", "chapterNumber", "title", "completed",
+        "totalParagraphs", "completedParagraphs", "createdAt", "updatedAt"
+      ]
+    },
+    "BookPage": {
+      "title": "BookPage",
+      "description": "A single scanned textbook page maintaining sequence and detected blocks.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "bookId": { "type": "string" },
+        "chapterId": { "type": "string" },
+        "pageNumber": { "type": "integer" },
+        "chapterTitle": { "type": "string" },
+        "localImagePath": { "type": "string" },
+        "rawText": { "type": "string" },
+        "diagramsSummary": { "type": "string" },
+        "tablesSummary": { "type": "string" },
+        "exercises": { "type": "array" },
+        "completed": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId", "bookId", "chapterId", "pageNumber", "chapterTitle",
+        "rawText", "exercises", "completed", "createdAt", "updatedAt"
+      ]
+    },
+    "BookParagraph": {
+      "title": "BookParagraph",
+      "description": "An ordered teaching unit (paragraph/heading/diagram/table/exercise) on a textbook page.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "bookId": { "type": "string" },
+        "chapterId": { "type": "string" },
+        "pageId": { "type": "string" },
+        "pageNumber": { "type": "integer" },
+        "orderIndex": { "type": "integer" },
+        "blockType": { "type": "string", "enum": ["HEADING", "PARAGRAPH", "DIAGRAM", "TABLE", "EXERCISE"] },
+        "text": { "type": "string" },
+        "explanationEn": { "type": "string" },
+        "explanationHi": { "type": "string" },
+        "explanationHinglish": { "type": "string" },
+        "exampleText": { "type": "string" },
+        "difficultWords": { "type": "array" },
+        "bboxTop": { "type": "number" },
+        "bboxLeft": { "type": "number" },
+        "bboxBottom": { "type": "number" },
+        "bboxRight": { "type": "number" },
+        "completed": { "type": "boolean" },
+        "bookmarked": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId", "bookId", "chapterId", "pageId", "pageNumber", "orderIndex",
+        "blockType", "text", "difficultWords", "bboxTop", "bboxLeft",
+        "bboxBottom", "bboxRight", "completed", "bookmarked", "createdAt", "updatedAt"
+      ]
+    },
+    "QaHistoryEntry": {
+      "title": "QaHistoryEntry",
+      "description": "Student question and AI teacher answer stored for learning memory.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "bookId": { "type": "string" },
+        "chapterId": { "type": "string" },
+        "paragraphId": { "type": "string" },
+        "pageNumber": { "type": "integer" },
+        "question": { "type": "string" },
+        "answer": { "type": "string" },
+        "language": { "type": "string", "enum": ["English", "Hindi", "Hinglish"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId", "bookId", "chapterId", "paragraphId", "pageNumber",
+        "question", "answer", "language", "createdAt", "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/StudentProfile" },
+      "description": "Student profile and intelligent learning memory."
+    },
+    "/users/{userId}/books/{bookId}": {
+      "schema": { "$ref": "#/entities/ScannedBook" },
+      "description": "Scanned textbooks owned by the student."
+    },
+    "/users/{userId}/books/{bookId}/chapters/{chapterId}": {
+      "schema": { "$ref": "#/entities/BookChapter" },
+      "description": "Chapters within a scanned textbook."
+    },
+    "/users/{userId}/books/{bookId}/pages/{pageId}": {
+      "schema": { "$ref": "#/entities/BookPage" },
+      "description": "Ordered textbook pages within a scanned book."
+    },
+    "/users/{userId}/books/{bookId}/paragraphs/{paragraphId}": {
+      "schema": { "$ref": "#/entities/BookParagraph" },
+      "description": "Ordered teaching paragraphs/blocks with bounding boxes and cached explanations."
+    },
+    "/users/{userId}/qa_history/{qaId}": {
+      "schema": { "$ref": "#/entities/QaHistoryEntry" },
+      "description": "Questions asked by the student and teacher responses."
+    }
+  }
+}

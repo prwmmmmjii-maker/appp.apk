@@ -1,0 +1,21 @@
+<resources>
+    <string name="app_name">Vidya Tutor</string>
+    <string name="auth_subtitle">Your warm AI personal tuition teacher for school textbooks</string>
+    <string name="auth_sign_in_google">Sign in with Google</string>
+    <string name="auth_signing_in">Signing in...</string>
+    <string name="auth_privacy_note">Your scanned textbooks, bookmarks, and learning memory stay private to your Google account.</string>
+    <string name="cd_teacher_illustration">Vidya Ma\'am holding an open textbook</string>
+    <string name="cd_empty_library">Stacked textbooks waiting to be scanned</string>
+    <string name="cd_back">Go back</string>
+    <string name="cd_mic_button">Speak to Vidya Ma\'am</string>
+    <string name="cd_speaker_button">Toggle teacher voice mute</string>
+    <string name="cd_bookmark_button">Bookmark this paragraph</string>
+    <string name="welcome_title">Meet Vidya Ma\'am</string>
+    <string name="welcome_body">Scan your physical school textbooks and learn every single paragraph step by step—just like sitting with a caring personal tuition teacher at home.</string>
+    <string name="get_started">Set Up My Study Profile</string>
+    <string name="scan_book">Scan Book</string>
+    <string name="my_library">My Library</string>
+    <string name="continue_learning">Continue Learning</string>
+    <string name="learning_progress">Progress</string>
+    <string name="settings_title">Settings &amp; Voice</string>
+</resources>

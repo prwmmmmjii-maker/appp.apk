@@ -1,0 +1,6 @@
+{
+  "name": "Vidya Tutor",
+  "description": "AI personal female tuition teacher that scans physical textbooks and teaches students step by step in English, Hindi, and Hinglish.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
